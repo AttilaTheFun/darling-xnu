@@ -10,6 +10,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/simple.h>
+#include <darling/emulation/common/guarded/table.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
@@ -288,6 +289,8 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 		case F_SETFD:
 			if (arg & ~FD_CLOEXEC)
 				return -EINVAL;
+			if (guard_table_check(fd, guard_flag_prevent_close))
+				return 0; // the emulation's own descriptors keep their flags
 			break;
 		case F_SETFL:
 			arg = oflags_bsd_to_linux(arg);
