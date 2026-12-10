@@ -13,6 +13,8 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/kqueue/kevent64.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
+#include <sys/mman.h>
 
 static int default_kq = -1;
 
@@ -175,11 +177,11 @@ void kevent_64_to_qos(const struct kevent64_s* ev64, struct kevent_qos_s *ev)
 // pthread priority for QOS_CLASS_DEFAULT (thread QoS 4), unspecified relative priority
 #define WQ_KEVENT_PRIORITY 0x8ff
 #define PTHREAD_PRIORITY_EVENT_MANAGER_FLAG 0x02000000
-#define WQ_QOS_TABLE_SIZE 1024
 
 #define WQDBG(...) // __simple_printf(__VA_ARGS__)
 
 static libsimple_once_t wq_manager_once = LIBSIMPLE_ONCE_INITIALIZER;
+extern void __simple_fprintf(int fd, const char* format, ...);
 
 static void wl_post_event(uint64_t id, const struct kevent_qos_s* ev);
 void wq_dbg_line(const char* what, long a, long b, long c);
@@ -192,11 +194,16 @@ struct wq_knote_qos
 	uint64_t udata;
 	int16_t filter;
 	bool used;
+	// juicebox: also in wq_qos_by_kq (kq_ident != ident)
+	bool in_kq;
 	uint32_t qos;
 	// workloop the knote was registered on with kevent_id (0: the workq kqueue)
 	uint64_t workloop;
 	// x86Sim: its ident in the shared kqueue (wl_kq_ident: a workloop's timers get one of their own)
 	uint64_t kq_ident;
+	// juicebox: chains of the hash (wq_qos_by_ident; the free list), and of wq_qos_by_kq
+	struct wq_knote_qos* next_ident;
+	struct wq_knote_qos* next_kq;
 };
 
 /*
@@ -206,7 +213,7 @@ struct wq_knote_qos
  * just armed, and that workloop's timers never fired again until something else re-armed them. PineBoard's startup
  * work then waited 25-30 s (the TV's "hot black" stayed up until the 30 s attention timeout) or for good (a boot
  * stuck black). A timer's ident means nothing to the kernel: a workloop's timer gets its own in the shared kqueue,
- * and its events go back to the workloop with the ident it registered (wq_qos_lookup).
+ * and its events go back to the workloop with the ident it registered (wq_qos_route).
  */
 static uint64_t wl_kq_ident(uint64_t workloop, const struct kevent_qos_s* ch)
 {
@@ -214,20 +221,163 @@ static uint64_t wl_kq_ident(uint64_t workloop, const struct kevent_qos_s* ch)
 		return ch->ident;
 	return 0x7000000000000000ull | ((workloop << 8) & 0x0fffffffffffff00ull) | (ch->ident & 0xff);
 }
-static struct wq_knote_qos wq_qos_table[WQ_QOS_TABLE_SIZE];
+/*
+ * juicebox (2026-12-10): the knotes, in a hash that grows. It was a table of 1024 (WQ_QOS_TABLE_SIZE) searched from
+ * end to end for every change and every event, and once it was full a knote went unrecorded and liveness was off for
+ * the whole process. A simulator's launchd watches every process with two proc knotes, and has some 900 of them
+ * alone by the middle of a boot, besides its ports and timers: the table filled. The event of a knote registered on
+ * a workloop but not recorded went to a plain kevent thread instead of the workloop's servicer (the lookup found
+ * no workloop), while the servicer, which libdispatch trusts to be the only thread that gets that workloop's events
+ * (as on XNU), deleted the knote with EV_DELETE|EV_ENABLE and freed its unote at once: the kevent thread merged the
+ * exit event into the freed unote and launchd died of a trap in _dispatch_kevent_merge (juicebox docs/tracing.md).
+ * Each knote is in wq_qos_by_ident by its ident and, if its ident in the shared kqueue differs (a workloop's timer),
+ * also in wq_qos_by_kq by that, so that a change (which has the registered ident) and an event (which has the
+ * kqueue's) both find it, as the table's search did. A knote that cannot be recorded (out of memory) is said so on
+ * stderr, and its events are dropped rather than delivered to a thread that does not own them.
+ */
+#define WQ_QOS_BUCKETS_MIN 1024
+#define WQ_QOS_CHUNK (64 * 1024)
+static struct wq_knote_qos** wq_qos_by_ident;
+static struct wq_knote_qos** wq_qos_by_kq;
+static unsigned long wq_qos_nbuckets; // a power of two, or 0 before the first knote
+static unsigned long wq_qos_count;
+static struct wq_knote_qos* wq_qos_free;
+static unsigned long wq_qos_failures;
 static libsimple_lock_t wq_qos_lock = LIBSIMPLE_LOCK_INITIALIZER;
-// x86Sim: set once a knote could not be recorded; from then on liveness is unknown
-static bool wq_qos_overflow;
+
+static void* wq_qos_mmap(unsigned long size)
+{
+	void* mem = sys_mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+	if ((long) mem < 0 && (long) mem > -4096)
+		return NULL;
+	return mem;
+}
+
+static unsigned long wq_qos_hash(uint64_t ident, int16_t filter)
+{
+	uint64_t x = ident ^ ((uint64_t) (uint16_t) filter << 48);
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdull;
+	x ^= x >> 33;
+	return (unsigned long) x & (wq_qos_nbuckets - 1);
+}
+
+static void wq_qos_link_locked(struct wq_knote_qos* e)
+{
+	unsigned long b = wq_qos_hash(e->ident, e->filter);
+	e->next_ident = wq_qos_by_ident[b];
+	wq_qos_by_ident[b] = e;
+	e->in_kq = e->kq_ident != e->ident;
+	if (e->in_kq)
+	{
+		b = wq_qos_hash(e->kq_ident, e->filter);
+		e->next_kq = wq_qos_by_kq[b];
+		wq_qos_by_kq[b] = e;
+	}
+}
+
+static void wq_qos_unlink_locked(struct wq_knote_qos* e)
+{
+	struct wq_knote_qos** p = &wq_qos_by_ident[wq_qos_hash(e->ident, e->filter)];
+	while (*p != e)
+		p = &(*p)->next_ident;
+	*p = e->next_ident;
+	if (e->in_kq)
+	{
+		p = &wq_qos_by_kq[wq_qos_hash(e->kq_ident, e->filter)];
+		while (*p != e)
+			p = &(*p)->next_kq;
+		*p = e->next_kq;
+		e->in_kq = false;
+	}
+}
+
+// Room for one more knote: the buckets doubled once there are twice as many knotes; false if out of memory
+static bool wq_qos_grow_locked(void)
+{
+	unsigned long n = wq_qos_nbuckets ? wq_qos_nbuckets : WQ_QOS_BUCKETS_MIN;
+	unsigned long i;
+
+	if (wq_qos_nbuckets == 0 || wq_qos_count + 1 > 2 * wq_qos_nbuckets)
+	{
+		struct wq_knote_qos** by_ident;
+		struct wq_knote_qos** by_kq;
+		struct wq_knote_qos* all = NULL;
+
+		if (wq_qos_nbuckets != 0)
+			n = 2 * wq_qos_nbuckets;
+		by_ident = wq_qos_mmap(n * sizeof(*by_ident));
+		by_kq = by_ident ? wq_qos_mmap(n * sizeof(*by_kq)) : NULL;
+		if (by_kq == NULL)
+		{
+			if (by_ident != NULL)
+				sys_munmap(by_ident, n * sizeof(*by_ident));
+			// a full chain still works, only slower
+			if (wq_qos_nbuckets == 0)
+				return false;
+		}
+		else
+		{
+			// every knote is in wq_qos_by_ident: take them all from there, and link them again
+			for (i = 0; i < wq_qos_nbuckets; i++)
+			{
+				while (wq_qos_by_ident[i] != NULL)
+				{
+					struct wq_knote_qos* e = wq_qos_by_ident[i];
+					wq_qos_by_ident[i] = e->next_ident;
+					e->next_ident = all;
+					all = e;
+				}
+			}
+			if (wq_qos_nbuckets != 0)
+			{
+				sys_munmap(wq_qos_by_ident, wq_qos_nbuckets * sizeof(*wq_qos_by_ident));
+				sys_munmap(wq_qos_by_kq, wq_qos_nbuckets * sizeof(*wq_qos_by_kq));
+			}
+			wq_qos_by_ident = by_ident;
+			wq_qos_by_kq = by_kq;
+			wq_qos_nbuckets = n;
+			while (all != NULL)
+			{
+				struct wq_knote_qos* e = all;
+				all = e->next_ident;
+				wq_qos_link_locked(e);
+			}
+		}
+	}
+
+	if (wq_qos_free == NULL)
+	{
+		struct wq_knote_qos* chunk = wq_qos_mmap(WQ_QOS_CHUNK);
+		if (chunk == NULL)
+			return false;
+		for (i = 0; i < WQ_QOS_CHUNK / sizeof(*chunk); i++)
+		{
+			chunk[i].next_ident = wq_qos_free;
+			wq_qos_free = &chunk[i];
+		}
+	}
+	return true;
+}
 
 static struct wq_knote_qos* wq_qos_find_locked(uint64_t ident, int16_t filter, uint64_t udata)
 {
 	struct wq_knote_qos* by_ident = NULL;
-	int i;
+	struct wq_knote_qos* e;
 
-	for (i = 0; i < WQ_QOS_TABLE_SIZE; i++)
+	if (wq_qos_nbuckets == 0)
+		return NULL;
+	for (e = wq_qos_by_ident[wq_qos_hash(ident, filter)]; e != NULL; e = e->next_ident)
 	{
-		struct wq_knote_qos* e = &wq_qos_table[i];
-		if (!e->used || (e->ident != ident && e->kq_ident != ident) || e->filter != filter)
+		if (e->ident != ident || e->filter != filter)
+			continue;
+		if (e->udata == udata)
+			return e;
+		by_ident = e;
+	}
+	for (e = wq_qos_by_kq[wq_qos_hash(ident, filter)]; e != NULL; e = e->next_kq)
+	{
+		if (e->kq_ident != ident || e->filter != filter)
 			continue;
 		if (e->udata == udata)
 			return e;
@@ -239,7 +389,6 @@ static struct wq_knote_qos* wq_qos_find_locked(uint64_t ident, int16_t filter, u
 static void wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
 {
 	struct wq_knote_qos* e;
-	int i;
 
 	libsimple_lock_lock(&wq_qos_lock);
 	e = wq_qos_find_locked(ch->ident, ch->filter, ch->udata);
@@ -250,31 +399,49 @@ static void wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
 	{
 		// x86Sim: see wq_apply_changes: only called once the delete took effect
 		if (e != NULL)
+		{
+			wq_qos_unlink_locked(e);
 			e->used = false;
+			e->next_ident = wq_qos_free;
+			wq_qos_free = e;
+			wq_qos_count--;
+		}
 	}
 	else if (ch->flags & EV_ADD)
 	{
+		uint64_t kq_ident = wl_kq_ident(workloop, ch);
 		if (e == NULL)
 		{
-			for (i = 0; i < WQ_QOS_TABLE_SIZE && wq_qos_table[i].used; i++);
-			if (i < WQ_QOS_TABLE_SIZE)
-				e = &wq_qos_table[i];
+			if (wq_qos_grow_locked())
+			{
+				e = wq_qos_free;
+				wq_qos_free = e->next_ident;
+				e->used = false;
+				e->in_kq = false;
+				wq_qos_count++;
+			}
 			else
 			{
-				__simple_printf("kevent workq: qos table full\n");
-				wq_qos_overflow = true;
+				wq_qos_failures++;
+				__simple_fprintf(2, "kevent workq: out of memory for knote ident=0x%llx filter=%d udata=0x%llx: its events are dropped\n",
+					(unsigned long long) ch->ident, ch->filter, (unsigned long long) ch->udata);
 			}
 		}
+		else if (e->ident != ch->ident || e->kq_ident != kq_ident)
+			wq_qos_unlink_locked(e);
 		if (e != NULL)
 		{
+			bool relink = !e->used || e->ident != ch->ident || e->kq_ident != kq_ident;
 			e->ident = ch->ident;
-			e->kq_ident = wl_kq_ident(workloop, ch);
+			e->kq_ident = kq_ident;
 			e->filter = ch->filter;
 			e->udata = ch->udata;
 			e->qos = ch->qos;
 			if (!e->used || workloop != 0)
 				e->workloop = workloop;
 			e->used = true;
+			if (relink)
+				wq_qos_link_locked(e);
 		}
 	}
 	else if (e != NULL && ch->qos != 0)
@@ -292,14 +459,13 @@ static void wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
  * disconnected and whose port it had destroyed ("Unexpected EV_VANISHED", Spotlight): libxpc
  * cancels a connection (EV_DELETE succeeds), destroys the port, darlingserver reports it
  * vanished to the still-open kqchan, the manager reads that before the close is seen...
+ * juicebox: a knote that is not recorded is not live (there is no table to overflow).
  * Called with wq_qos_lock held.
  */
 static bool wq_knote_live_locked(const struct kevent_qos_s* ev)
 {
 	struct wq_knote_qos* e;
 
-	if (wq_qos_overflow)
-		return true;
 	e = wq_qos_find_locked(ev->ident, ev->filter, ev->udata);
 	if (e == NULL)
 		return false;
@@ -315,22 +481,32 @@ static bool wq_knote_live(const struct kevent_qos_s* ev)
 	return live;
 }
 
-static uint32_t wq_qos_lookup(struct kevent_qos_s* ev, uint64_t* workloop)
+/*
+ * The event's qos and workloop, as its knote was registered, and its ident as registered (wl_kq_ident); false if
+ * its knote is not live (see wq_knote_live_locked). juicebox: one look under the lock: checked apart, a knote
+ * deleted between the two came out live but with no workloop, and its event went to a plain kevent thread.
+ */
+static bool wq_qos_route(struct kevent_qos_s* ev, uint64_t* workloop)
 {
 	struct wq_knote_qos* e;
-	uint32_t qos = 0;
+	bool live = false;
 
 	*workloop = 0;
+	ev->qos = 0;
 	libsimple_lock_lock(&wq_qos_lock);
-	e = wq_qos_find_locked(ev->ident, ev->filter, ev->udata);
-	if (e != NULL)
+	if (wq_knote_live_locked(ev))
 	{
-		qos = e->qos;
+		e = wq_qos_find_locked(ev->ident, ev->filter, ev->udata);
+		ev->qos = e->qos;
 		*workloop = e->workloop;
 		ev->ident = e->ident; // x86Sim: as registered (wl_kq_ident)
+		live = true;
 	}
+	else if (wq_qos_failures != 0 && (ev->flags & EV_UDATA_SPECIFIC))
+		__simple_fprintf(2, "kevent workq: dropped an event of a knote not recorded: ident=0x%llx filter=%d udata=0x%llx\n",
+			(unsigned long long) ev->ident, ev->filter, (unsigned long long) ev->udata);
 	libsimple_lock_unlock(&wq_qos_lock);
-	return qos;
+	return live;
 }
 
 // Apply a changelist to the workq kqueue; with `receipts`, errors come back in it
@@ -528,12 +704,11 @@ static void* wq_kevent_manager(void* unused)
 			uint64_t workloop;
 			kevent_64_to_qos(&ev64[i], &ev);
 			// x86Sim: drop events of knotes deleted since the copyout (see wq_knote_live_locked)
-			if (!wq_knote_live(&ev))
+			if (!wq_qos_route(&ev, &workloop))
 			{
 				wq_dbg_event(&ev64[i], false, 0, 0);
 				continue;
 			}
-			ev.qos = wq_qos_lookup(&ev, &workloop);
 			wq_dbg_event(&ev64[i], true, ev.qos, workloop);
 			if (workloop != 0)
 			{
