@@ -64,6 +64,7 @@ extern kern_return_t mach_port_deallocate(mach_port_t task, mach_port_t name);
 
 // Layout of [xnu]/bsd/sys/spawn_internal.h
 #define PSPA_SPECIAL 0
+#define PSPA_EXCEPTION 1 // (juicebox: exception ports)
 #define PSPA_IMP_WATCHPORTS 3
 #define PSPA_REGISTERED_PORTS 4
 
@@ -143,6 +144,8 @@ static int spawn_set_ports(struct spawn_port_actions* acts, bool registered, str
 				if (registered && nreg < 3)
 					reg[nreg++] = act->new_port;
 				break;
+			case PSPA_EXCEPTION: // (juicebox: exception ports) spawn_set_exc_ports
+				break;
 			case PSPA_IMP_WATCHPORTS:
 				// importance (priority) donation only; nothing to emulate
 				break;
@@ -153,6 +156,61 @@ static int spawn_set_ports(struct spawn_port_actions* acts, bool registered, str
 	if (nreg > 0)
 		mach_ports_register(mach_task_self_, reg, nreg);
 	return nsaved;
+}
+
+// (juicebox: exception ports) posix_spawnattr_setexceptionports_np: launchd gives each process the crash reporter's
+// port this way (patch-crash.py). The parent sets them on itself around the fork, since the child inherits a task's
+// exception ports, and puts back the ones it had; with `saved` NULL they are just set (POSIX_SPAWN_SETEXEC).
+extern kern_return_t task_swap_exception_ports(mach_port_t task, unsigned int exception_mask, mach_port_t new_port,
+	int new_behavior, int new_flavor, unsigned int* masks, unsigned int* masksCnt, mach_port_t* old_handlers,
+	int* old_behaviors, int* old_flavors);
+extern kern_return_t task_set_exception_ports(mach_port_t task, unsigned int exception_mask, mach_port_t new_port,
+	int behavior, int new_flavor);
+
+#define SPAWN_SAVED_EXC 32
+
+struct spawn_saved_exc
+{
+	unsigned int mask;
+	mach_port_t port;
+	int behavior;
+	int flavor;
+};
+
+static int spawn_set_exc_ports(struct spawn_port_actions* acts, struct spawn_saved_exc* saved)
+{
+	int i, nsaved = 0;
+	for (i = 0; i < acts->pspa_count; i++)
+	{
+		const struct spawn_port_action* act = &acts->pspa_actions[i];
+		if (act->port_type != PSPA_EXCEPTION)
+			continue;
+		if (saved == NULL)
+		{
+			task_set_exception_ports(mach_task_self_, act->mask, act->new_port, act->behavior, act->flavor);
+			continue;
+		}
+		unsigned int masks[SPAWN_SAVED_EXC], n = SPAWN_SAVED_EXC - nsaved;
+		mach_port_t ports[SPAWN_SAVED_EXC];
+		int behaviors[SPAWN_SAVED_EXC], flavors[SPAWN_SAVED_EXC];
+		if (n == 0 || task_swap_exception_ports(mach_task_self_, act->mask, act->new_port, act->behavior, act->flavor,
+				masks, &n, ports, behaviors, flavors) != KERN_SUCCESS)
+			continue;
+		for (unsigned int j = 0; j < n && nsaved < SPAWN_SAVED_EXC; j++)
+			saved[nsaved++] = (struct spawn_saved_exc) { masks[j], ports[j], behaviors[j], flavors[j] };
+	}
+	return nsaved;
+}
+
+static void spawn_restore_exc_ports(const struct spawn_saved_exc* saved, int nsaved)
+{
+	// in the order they were saved: a later action's entries are the earlier ones' replacements
+	for (int i = nsaved - 1; i >= 0; i--)
+	{
+		task_set_exception_ports(mach_task_self_, saved[i].mask, saved[i].port, saved[i].behavior, saved[i].flavor);
+		if (saved[i].port != MACH_PORT_NULL)
+			mach_port_deallocate(mach_task_self_, saved[i].port);
+	}
 }
 
 static void spawn_restore_ports(const struct spawn_saved_port* saved, int nsaved)
@@ -174,6 +232,8 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
 	struct spawn_port_actions* port_actions = spawn_port_actions(desc);
 	struct spawn_saved_port saved_ports[SPAWN_SAVED_PORTS];
 	int nsaved_ports = 0;
+	struct spawn_saved_exc saved_exc[SPAWN_SAVED_EXC]; // (juicebox: exception ports)
+	int nsaved_exc = 0;
 
 	if (desc && desc->attrp && desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC)
 		goto no_fork;
@@ -191,7 +251,10 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
 		_libkernel_functions->posix_spawn_prepare();
 
 	if (port_actions != NULL)
+	{
 		nsaved_ports = spawn_set_ports(port_actions, false, saved_ports);
+		nsaved_exc = spawn_set_exc_ports(port_actions, saved_exc); // (juicebox: exception ports)
+	}
 
 	if ((my_pid = sys_fork()) == 0)
 	{
@@ -488,7 +551,10 @@ no_fork:
 		}
 
 		if (port_actions != NULL && desc->attrp && (desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC))
+		{
 			spawn_set_ports(port_actions, true, NULL);
+			spawn_set_exc_ports(port_actions, NULL); // (juicebox: exception ports)
+		}
 
 		ret = sys_execve((char*) path, argvp, envp);
 fail:
@@ -515,6 +581,8 @@ fail:
 
 		if (nsaved_ports > 0)
 			spawn_restore_ports(saved_ports, nsaved_ports);
+		if (nsaved_exc > 0) // (juicebox: exception ports)
+			spawn_restore_exc_ports(saved_exc, nsaved_exc);
 
 		if (darling_libkernel_functions_present())
 			_libkernel_functions->posix_spawn_parent();

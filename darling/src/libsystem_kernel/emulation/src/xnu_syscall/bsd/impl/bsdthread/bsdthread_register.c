@@ -63,6 +63,13 @@ void set_thread_handles(uintptr_t pthread_handle)
 	}
 }
 
+// (juicebox: thread names) applehost's: a thread's handles as its program's libpthread has them (patch-crash.py)
+__attribute__((visibility("default")))
+void __darling_set_thread_handles(uintptr_t pthread_handle)
+{
+	set_thread_handles(pthread_handle);
+}
+
 #ifndef VARIANT_DYLD
 extern bool darling_foreign_libsystem(void);
 #endif

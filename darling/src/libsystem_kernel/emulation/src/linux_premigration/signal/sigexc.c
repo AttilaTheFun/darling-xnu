@@ -1096,6 +1096,27 @@ static void sigexc_handler_inner(int linux_signum, struct linux_siginfo* info, s
 		exception_trapno = ctxt->uc_mcontext.gregs.trapno;
 		exception_err = ctxt->uc_mcontext.gregs.err;
 	}
+#elif defined(__aarch64__) || defined(__arm64__)
+	// (juicebox: crash reports) the fault's address and syndrome (Linux's esr_context record), as XNU's
+	// ARM_EXCEPTION_STATE64 (patch-crash.py)
+	if (is_thread_fault(linux_signum, info) && ctxt != NULL)
+	{
+		has_exception_state = true;
+		exception_fault_address = ctxt->uc_mcontext.gregs.fault_address;
+		const unsigned char* record = (const unsigned char*) ctxt->uc_mcontext.__reserved;
+		for (unsigned int at = 0; at + 16 <= sizeof(ctxt->uc_mcontext.__reserved); )
+		{
+			uint32_t magic = *(const uint32_t*) (record + at), size = *(const uint32_t*) (record + at + 4);
+			if (magic == 0 || size < 8)
+				break;
+			if (magic == 0x45535201 /* ESR_MAGIC */ && size >= 16)
+			{
+				exception_err = (uint32_t) *(const uint64_t*) (record + at + 8);
+				break;
+			}
+			at += size;
+		}
+	}
 #endif
 
 	int ret = dserver_rpc_sigprocess(bsd_signum, linux_signum, sig_pid, sig_code, (void *) sig_addr, &tstate, &fstate,
@@ -1197,6 +1218,15 @@ static void sigexc_handler_inner(int linux_signum, struct linux_siginfo* info, s
 			else
 			{
 				kern_printf("sigexc: emulating default signal effects\n");
+				// (juicebox: crash reports) a crash signal (SA_CORE) is reported first, as XNU reports a corpse
+				// (darlingserver CrashNotify; patch-crash.py)
+				if (bsd_signum == SIGQUIT || bsd_signum == SIGILL || bsd_signum == SIGTRAP || bsd_signum == SIGABRT
+						|| bsd_signum == SIGEMT || bsd_signum == SIGFPE || bsd_signum == SIGBUS || bsd_signum == SIGSEGV
+						|| bsd_signum == SIGSYS)
+				{
+					int32_t reported = 0;
+					dserver_rpc_crash_notify(bsd_signum, (uint64_t) (uintptr_t) &tstate, (uint64_t) (uintptr_t) &fstate, &reported);
+				}
 				// Set handler to SIG_DFL
 				struct linux_sigaction sa;
 				sa.sa_sigaction = (linux_sig_handler*) NULL; // SIG_DFL
@@ -1580,6 +1610,8 @@ void float_state_to_mcontext(const arm_neon_state64_t_linux* s, unsigned char* r
 
 void sigexc_thread_setup(void)
 {
+	// (juicebox: thread names) a new thread has no name, as on macOS, not its creator's (patch-crash.py)
+	LINUX_SYSCALL(__NR_prctl, 15 /* PR_SET_NAME */, "mldr", 0UL, 0UL, 0UL);
 	// x86Sim: a new thread inherits its creator's signal mask, which can have the
 	// SIGEXC/S2C signals blocked (threads started from inside a syscall, e.g. the
 	// workqueue). darlingserver then cannot reach the thread for S2C calls and both

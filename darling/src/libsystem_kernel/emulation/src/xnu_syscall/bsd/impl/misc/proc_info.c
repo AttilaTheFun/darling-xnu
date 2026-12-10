@@ -778,6 +778,9 @@ static long _proc_pidinfo_pidthreadinfo(int32_t pid, uint64_t thread_handle, voi
 		int length = strlen(info->pth_name);
 		if (length > 0 && info->pth_name[length-1] == '\n')
 			info->pth_name[length-1] = 0;
+		// (juicebox: thread names) Linux's name for a thread no one named (patch-crash.py)
+		if (strcmp(info->pth_name, "mldr") == 0)
+			info->pth_name[0] = 0;
 	}
 
 	// TODO: Other proc_threadinfo fields
