@@ -38,6 +38,10 @@ struct linux_timespec_tracee {
 	long tv_nsec;
 };
 
+// (juicebox) set when this process may be traced the signal way (PT_TRACE_ME, a stop for its tracer): its signals
+// then ask darlingserver whether they stop it (ptrace_stop). A hint only (a fork's child has it too): the server says.
+bool ptrace_traced_hint;
+
 // Processes this process attached to; 0 marks a free slot.
 static int tracees[TRACEE_MAX];
 
@@ -125,6 +129,124 @@ static int tracee_exit_status(int pid)
 	return (state == 'Z' && field == 52) ? (int) exit_code : 0;
 }
 
+// Whether a process has a handler for a Linux signal (SigCgt in /proc/<pid>/status), which every program of
+// Darling's has for SIGNAL_SIGEXC_STOP once it has started; until then the signal would end it.
+static bool catches_signal(int pid, int linux_signum)
+{
+	char path[32] = "/proc/";
+	int len = 6;
+	char digits[12];
+	int nd = 0;
+	for (unsigned v = (unsigned) pid; v != 0; v /= 10)
+		digits[nd++] = '0' + (v % 10);
+	while (nd > 0)
+		path[len++] = digits[--nd];
+	const char suffix[] = "/status";
+	for (int i = 0; i < (int) sizeof(suffix); i++)
+		path[len++] = suffix[i];
+
+	int fd = sys_open_nocancel(path, BSD_O_RDONLY, 0);
+	if (fd < 0)
+		return false;
+	char buf[2048];
+	int n = sys_read_nocancel(fd, buf, sizeof(buf) - 1);
+	close_internal(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+
+	const char key[] = "\nSigCgt:";
+	for (char* p = buf; *p != '\0'; p++)
+	{
+		int k = 0;
+		while (key[k] != '\0' && p[k] == key[k])
+			k++;
+		if (key[k] != '\0')
+			continue;
+		p += k;
+		while (*p == ' ' || *p == '\t')
+			p++;
+		unsigned long long mask = 0;
+		for (;; p++)
+		{
+			if (*p >= '0' && *p <= '9')
+				mask = (mask << 4) | (unsigned) (*p - '0');
+			else if (*p >= 'a' && *p <= 'f')
+				mask = (mask << 4) | (unsigned) (*p - 'a' + 10);
+			else
+				break;
+		}
+		return (mask >> (linux_signum - 1)) & 1;
+	}
+	return false;
+}
+
+// A process's state letter (the third field of /proc/<pid>/stat: T when stopped), or 0
+static char proc_state(int pid)
+{
+	char path[32] = "/proc/";
+	int len = 6;
+	char digits[12];
+	int nd = 0;
+	for (unsigned v = (unsigned) pid; v != 0; v /= 10)
+		digits[nd++] = '0' + (v % 10);
+	while (nd > 0)
+		path[len++] = digits[--nd];
+	const char suffix[] = "/stat";
+	for (int i = 0; i < (int) sizeof(suffix); i++)
+		path[len++] = suffix[i];
+
+	int fd = sys_open_nocancel(path, BSD_O_RDONLY, 0);
+	if (fd < 0)
+		return 0;
+	char buf[512];
+	int n = sys_read_nocancel(fd, buf, sizeof(buf) - 1);
+	close_internal(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = '\0';
+	// the command name may contain anything, so look after the last ')'
+	char* p = buf + n;
+	while (p > buf && *p != ')')
+		p--;
+	return (*p == ')' && p[1] == ' ') ? p[2] : 0;
+}
+
+// A process's parent (the fourth field of /proc/<pid>/stat), or -1
+static int proc_ppid(int pid)
+{
+	char path[32] = "/proc/";
+	int len = 6;
+	char digits[12];
+	int nd = 0;
+	for (unsigned v = (unsigned) pid; v != 0; v /= 10)
+		digits[nd++] = '0' + (v % 10);
+	while (nd > 0)
+		path[len++] = digits[--nd];
+	const char suffix[] = "/stat";
+	for (int i = 0; i < (int) sizeof(suffix); i++)
+		path[len++] = suffix[i];
+
+	int fd = sys_open_nocancel(path, BSD_O_RDONLY, 0);
+	if (fd < 0)
+		return -1;
+	char buf[512];
+	int n = sys_read_nocancel(fd, buf, sizeof(buf) - 1);
+	close_internal(fd);
+	if (n <= 0)
+		return -1;
+	buf[n] = '\0';
+	char* p = buf + n;
+	while (p > buf && *p != ')')
+		p--;
+	if (*p != ')' || p[1] != ' ' || p[2] == '\0' || p[3] != ' ')
+		return -1;
+	int ppid = 0;
+	for (p += 4; *p >= '0' && *p <= '9'; p++)
+		ppid = ppid * 10 + (*p - '0');
+	return ppid;
+}
+
 long ptrace_wait_tracee(int pid, int* linux_status, int nohang)
 {
 	int candidates[TRACEE_MAX];
@@ -206,6 +328,7 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 			}
 			ret = errno_linux_to_bsd(-ret);
 			
+			ptrace_traced_hint = true;
 			//return ret;
 			cmd = "PT_PTRACE_ME"; break;
 		}
@@ -238,8 +361,8 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 			}
 
 			tracee_add(pid);
-			sys_kill(pid, SIGSTOP, 1);
 
+			// signals become Mach exceptions first, so that the stop below reaches the debugger as one
 			ret = dserver_rpc_ptrace_sigexc(pid, true);
 			if (ret < 0) {
 				__simple_printf("dserver_rpc_ptrace_sigexc failed internally: %d", ret);
@@ -247,11 +370,40 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 			}
 			ret = errno_linux_to_bsd(-ret);
 
+			// the stop XNU sends with PT_ATTACHEXC; a real SIGSTOP would stop the process without telling anyone
+			if (catches_signal(pid, SIGNAL_SIGEXC_STOP))
+			{
+				// a process that was spawned suspended (or stopped) waits in a real Linux stop, where it would never
+				// take the signal. It is let go to take it (the kernel runs the handler before any of its own code), and
+				// the stop says so (si_value 1): the process suspends its own task before it reports the stop, so it
+				// stays held, as XNU keeps a suspended task's suspend count, until a task_resume lets it go
+				bool stopped = proc_state(pid) == 'T';
+				struct linux_siginfo info;
+				__builtin_memset(&info, 0, sizeof(info));
+				info.si_signo = SIGNAL_SIGEXC_STOP;
+				info.si_code = -1; // SI_QUEUE
+				info.si_pid = LINUX_SYSCALL0(__NR_getpid);
+				info.si_uid = LINUX_SYSCALL0(__NR_getuid);
+				info.si_value = stopped;
+				LINUX_SYSCALL(__NR_rt_sigqueueinfo, pid, SIGNAL_SIGEXC_STOP, &info);
+				if (stopped)
+					sys_kill(pid, SIGCONT, 1);
+			}
+			else
+				sys_kill(pid, SIGSTOP, 1);
+
 			cmd = "PT_ATTACHEXC";
 			break;
 		}
 		case XNU_PT_ATTACH:
 		{
+			// (juicebox) only by the target's parent: another tracer's wait could not see the stops (ENOTSUP until it can)
+			if (proc_ppid(pid) != getpid())
+			{
+				ret = -ENOTSUP;
+				cmd = "PT_ATTACH";
+				break;
+			}
 			ret = dserver_rpc_set_tracer(pid, getpid());
 			if (ret < 0) {
 				__simple_printf("dserver_rpc_set_tracer failed internally: %d", ret);
@@ -303,6 +455,9 @@ long sys_ptrace(int request, int pid, void* addr, int data)
 		}
 		case XNU_PT_CONTINUE:
 		{
+			// the signal it is to deliver as it goes on (data; 0: none), if it stopped for this tracer
+			int32_t unused;
+			dserver_rpc_ptrace_stop(pid, 2, data > 0 ? data : 0, &unused);
 			ret = sys_kill(pid, SIGCONT, 1);
 
 			/*

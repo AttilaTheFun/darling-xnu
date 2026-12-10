@@ -41,6 +41,7 @@
 #include <darling/emulation/conversion/signal/sigaction.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h>
 
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
@@ -356,6 +357,14 @@ static long sq_futex_wait(uint64_t* word, uint32_t expected, const struct sq_tim
 		SQ_FUTEX_BITSET_MATCH_ANY);
 }
 
+// a receive's wait, which the thread's mark for cancellation ends (PTHREAD_SYSCALL_ABORTED), as XNU's
+// thread_abort_safely() ends it: the receive is then MACH_RCV_INTERRUPTED, whatever its options
+static long sq_futex_wait_rcv(uint64_t* word, uint32_t expected, const struct sq_timespec* deadline)
+{
+	return pthread_abortable_syscall((long) word, SQ_FUTEX_WAIT_BITSET, expected, (long) deadline, 0,
+		SQ_FUTEX_BITSET_MATCH_ANY, __NR_futex);
+}
+
 // a receive-only call through the server, the same as the generic trap does it
 static mach_msg_return_t sq_server_receive(void* rcv_addr, mach_msg_option_t option, mach_msg_size_t rcv_size,
 		mach_port_name_t rcv_name, mach_msg_timeout_t timeout, bool may_wait_locally)
@@ -613,7 +622,7 @@ static bool sq_receive(void* rcv_addr, mach_msg_option_t option, mach_msg_size_t
 			// the wait is only for the queue of this call's port: a head with another epoch is looked at
 			// from the top
 			if (!DSQ_IS_CLOSED(h) && DSQ_H_EPOCH(h) == entry.epoch && DSQ_LEN(h, d) == 0)
-				ret = sq_futex_wait(&qslot->head, (uint32_t) h, &deadline);
+				ret = sq_futex_wait_rcv(&qslot->head, (uint32_t) h, &deadline);
 			__atomic_sub_fetch(&qslot->rcv_waiters, 1, __ATOMIC_ACQ_REL);
 
 			h = dsq_load(&qslot->head);
@@ -638,7 +647,7 @@ static bool sq_receive(void* rcv_addr, mach_msg_option_t option, mach_msg_size_t
 				*result = MACH_RCV_TIMED_OUT;
 				return true;
 			}
-			if (ret == -LINUX_EINTR && (option & MACH_RCV_INTERRUPT))
+			if ((ret == -LINUX_EINTR && (option & MACH_RCV_INTERRUPT)) || ret == PTHREAD_SYSCALL_ABORTED)
 			{
 				*result = MACH_RCV_INTERRUPTED;
 				return true;
@@ -811,12 +820,12 @@ static bool sq_set_receive(dsq_name_entry_t entry, void* rcv_addr, mach_msg_opti
 			h = dsq_load(&qslot->head);
 			// the wait is only for this call's set: a head that is closed or has another epoch is looked at from the top
 			if (!DSQ_IS_CLOSED(h) && DSQ_H_EPOCH(h) == entry.epoch)
-				ret = sq_futex_wait((uint64_t*) &qslot->setword, word, &deadline);
+				ret = sq_futex_wait_rcv((uint64_t*) &qslot->setword, word, &deadline);
 			__atomic_sub_fetch(&qslot->rcv_waiters, 1, __ATOMIC_SEQ_CST);
 
 			if (ret == -LINUX_ETIMEDOUT)
 				expired = true; // one more look before giving up
-			else if (ret == -LINUX_EINTR && (option & MACH_RCV_INTERRUPT))
+			else if ((ret == -LINUX_EINTR && (option & MACH_RCV_INTERRUPT)) || ret == PTHREAD_SYSCALL_ABORTED)
 			{
 				*result = MACH_RCV_INTERRUPTED;
 				return true;

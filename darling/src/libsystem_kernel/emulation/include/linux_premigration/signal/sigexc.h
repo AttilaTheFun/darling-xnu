@@ -10,6 +10,10 @@
 // Uses one of the below magic values to toggle the debugging state
 #define SIGNAL_SIGEXC_SUSPEND	LINUX_SIGRTMIN
 #define SIGNAL_S2C (LINUX_SIGRTMIN + 1)
+// A tracer's stop (PT_ATTACHEXC): Linux's SIGSTOP stops a process without running a handler, so a debugger sends
+// this instead, and sigexc_handler takes it as a SIGSTOP sent by a process: darlingserver reports it to the
+// debugger as a Mach exception (EXC_SOFT_SIGNAL) while the process is traced, and stops the process otherwise.
+#define SIGNAL_SIGEXC_STOP (LINUX_SIGRTMIN + 2)
 
 void sigexc_setup(void);
 

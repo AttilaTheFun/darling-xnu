@@ -226,6 +226,37 @@ long pthread_cancelable_syscall(long a1, long a2, long a3, long a4, long a5, lon
 	return ret;
 }
 
+long pthread_abortable_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
+{
+	volatile uint8_t* slot = cancel_slot();
+
+	if (slot == NULL || __atomic_load_n(&slot[PTHREAD_CANCEL_ABORTED_BYTE], __ATOMIC_RELAXED) != 0)
+		return linux_syscall(a1, a2, a3, a4, a5, a6, nr);
+
+	// marked before the wait: the abort came with the mark, and this wait goes on (as on a Mac:
+	// tools/calls/cancel-msg.c), until the thread acts on the cancel at a cancellation point
+	if (__atomic_load_n(&slot[CANCEL_MARKED_BYTE], __ATOMIC_RELAXED) != 0)
+		return linux_syscall(a1, a2, a3, a4, a5, a6, nr);
+
+	// waiting: darlingserver, when it marks the thread, sees it here and interrupts the wait; a mark that comes
+	// between the check above and the wait itself is seen by the cancelable syscall's window (a wait it ends)
+	uint8_t was_waiting = __atomic_load_n(&slot[CANCEL_WAITING_BYTE], __ATOMIC_RELAXED);
+	__atomic_store_n(&slot[CANCEL_WAITING_BYTE], 1, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+	long ret = linux_syscall_cancelable(a1, a2, a3, a4, a5, a6, nr, &slot[CANCEL_MARKED_BYTE]);
+
+	__atomic_store_n(&slot[CANCEL_WAITING_BYTE], was_waiting, __ATOMIC_RELAXED);
+
+	if (ret == -LINUX_EINTR && __atomic_load_n(&slot[CANCEL_MARKED_BYTE], __ATOMIC_RELAXED) != 0
+			&& dserver_rpc_pthread_testcancel() == 0)
+	{
+		__atomic_store_n(&slot[PTHREAD_CANCEL_ABORTED_BYTE], 1, __ATOMIC_RELAXED);
+		return PTHREAD_SYSCALL_ABORTED;
+	}
+	return ret;
+}
+
 long pthread_cancelable_syscall_restart(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
 {
 	// without libpthread's TSD there is no way to tell what interrupted the syscall

@@ -23,4 +23,9 @@ long sys_ptrace(int request, int pid, void* addr, int data);
 // process matches).
 long ptrace_wait_tracee(int pid, int* linux_status, int nohang);
 
+#include <stdbool.h>
+
+// (juicebox) this process may be traced the signal way (see ptrace.c)
+extern bool ptrace_traced_hint;
+
 #endif // LINUX_PTRACE_H

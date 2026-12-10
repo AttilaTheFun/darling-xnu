@@ -602,6 +602,7 @@ extern int dserver_rpc_set_dyld_info(unsigned long long, unsigned long long);
 extern int dserver_rpc_started_suspended(_Bool*);
 extern int dserver_rpc_get_tracer(int*);
 extern void (*__darling_thread_ports_hook)(int);
+extern void* (*__darling_user_state_hook)(void*, void**);
 
 struct darling_applehost_interface
 {
@@ -622,6 +623,7 @@ struct darling_applehost_interface
 	int (*started_suspended)(_Bool*);
 	int (*get_tracer)(int*);
 	void (**thread_ports)(int);
+	void* (**user_state)(void*, void**);
 };
 
 __attribute__((visibility("default")))
@@ -640,6 +642,7 @@ const struct darling_applehost_interface* __darling_applehost_interface(void)
 		&dserver_rpc_started_suspended,
 		&dserver_rpc_get_tracer,
 		&__darling_thread_ports_hook,
+		&__darling_user_state_hook,
 	};
 	return &interface;
 }

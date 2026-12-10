@@ -1,4 +1,5 @@
 #include <darling/emulation/linux_premigration/signal/sigexc.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/misc/ptrace.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -380,10 +381,13 @@ static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, void* fst
 #define kern_printf(...)
 #endif
 
+static void install_sigexc_handler(int linux_signum, bool restart, bool onstack);
+
 void sigexc_setup1(void)
 {
 	handle_rt_signal(SIGNAL_SIGEXC_SUSPEND);
 	handle_rt_signal(SIGNAL_S2C);
+	install_sigexc_handler(SIGNAL_SIGEXC_STOP, true, true);
 }
 
 void sigexc_setup2(void)
@@ -391,6 +395,7 @@ void sigexc_setup2(void)
 	linux_sigset_t set;
 	set = (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
 	set |= (1ull << (SIGNAL_S2C-1));
+	set |= (1ull << (SIGNAL_SIGEXC_STOP-1));
 
 	LINUX_SYSCALL(__NR_rt_sigprocmask, 1 /* LINUX_SIG_UNBLOCK */,
 		&set, NULL, sizeof(linux_sigset_t));
@@ -647,6 +652,28 @@ void darling_sigexc_self(void)
 }
 
 
+// (juicebox) applehost's: the registers of the program's call that the signal came in, while the emulation served
+// it (its general registers, and the trap's whole frame when it has one, for the vector registers), or NULL
+void* (*__darling_user_state_hook)(void* ctxt, void** call_ctxt) = 0;
+
+// The registers a debugger is shown of a thread a signal stopped, and that it may change: the program's at its trap
+// when the signal came in while the emulation served a call of the program's, as XNU shows a thread in a call
+static void user_view(struct linux_ucontext* ctxt, struct linux_gregset** gregs, void** vregs)
+{
+	*gregs = &ctxt->uc_mcontext.gregs;
+	*vregs = ctxt->uc_mcontext.__reserved;
+#if defined(__aarch64__) || defined(__arm64__)
+	void* call_ctxt = NULL;
+	struct linux_gregset* user = __darling_user_state_hook ? __darling_user_state_hook(ctxt, &call_ctxt) : NULL;
+	if (user != NULL)
+	{
+		*gregs = user;
+		if (call_ctxt != NULL)
+			*vregs = ((struct linux_ucontext*) call_ctxt)->uc_mcontext.__reserved;
+	}
+#endif
+}
+
 static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, void* fstate)
 {
 #if defined(__x86_64__)
@@ -659,8 +686,11 @@ static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, void* fst
 	mcontext_to_thread_state(&ctxt->uc_mcontext.gregs, (x86_thread_state32_t*) tstate);
 	mcontext_to_float_state(ctxt->uc_mcontext.fpregs, (x86_float_state32_t*) fstate);
 #elif defined(__aarch64__) || defined(__arm64__)
-	mcontext_to_thread_state(&ctxt->uc_mcontext.gregs, (arm_thread_state64_t*) tstate);
-	mcontext_to_float_state(ctxt->uc_mcontext.__reserved, (arm_neon_state64_t_linux*) fstate);
+	struct linux_gregset* gregs;
+	void* vregs;
+	user_view(ctxt, &gregs, &vregs);
+	mcontext_to_thread_state(gregs, (arm_thread_state64_t*) tstate);
+	mcontext_to_float_state(vregs, (arm_neon_state64_t_linux*) fstate);
 #endif
 
 }
@@ -678,8 +708,11 @@ static void state_from_kernel(struct linux_ucontext* ctxt, const void* tstate, c
 	thread_state_to_mcontext((const x86_thread_state32_t*) tstate, &ctxt->uc_mcontext.gregs);
 	float_state_to_mcontext((const x86_float_state32_t*) fstate, ctxt->uc_mcontext.fpregs);
 #elif defined(__aarch64__) || defined(__arm64__)
-	thread_state_to_mcontext((const arm_thread_state64_t*) tstate, &ctxt->uc_mcontext.gregs);
-	float_state_to_mcontext((const arm_neon_state64_t_linux*) fstate, ctxt->uc_mcontext.__reserved);
+	struct linux_gregset* gregs;
+	void* vregs;
+	user_view(ctxt, &gregs, &vregs);
+	thread_state_to_mcontext((const arm_thread_state64_t*) tstate, gregs);
+	float_state_to_mcontext((const arm_neon_state64_t_linux*) fstate, vregs);
 #endif
 }
 
@@ -992,6 +1025,11 @@ static void sigexc_handler_inner(int linux_signum, struct linux_siginfo* info, s
 	if (linux_signum == LINUX_SIGCONT)
 		goto out;
 
+	// a tracer's stop (see SIGNAL_SIGEXC_STOP) is a SIGSTOP that a process sent
+	bool tracer_stop = linux_signum == SIGNAL_SIGEXC_STOP;
+	if (tracer_stop)
+		linux_signum = LINUX_SIGSTOP;
+
 	int bsd_signum = signum_linux_to_bsd(linux_signum);
 	if (bsd_signum <= 0)
 	{
@@ -1029,7 +1067,22 @@ static void sigexc_handler_inner(int linux_signum, struct linux_siginfo* info, s
 	// from another process, so its fields cannot be read unconditionally.
 	int sig_pid = info ? info->si_pid : 0;
 	int sig_code = info ? info->si_code : 0;
+	if (tracer_stop)
+		sig_code = 0; // SI_USER, not the SI_QUEUE it came with
+	// a stand-in for a process that was stopped (spawned suspended, say): the attach had to let it go to take the
+	// stop, so its task is suspended now, and it stays held after the debugger's answer until a task_resume
+	if (tracer_stop && info != NULL && info->si_value == 1)
+	{
+		int32_t unused;
+		dserver_rpc_ptrace_stop(0, 4, 0, &unused);
+	}
 	unsigned long long sig_addr = info ? (unsigned long long) info->si_addr : 0;
+#if defined(__aarch64__) || defined(__arm64__)
+	// a breakpoint's exception names its PC (XNU: EXC_ARM_BREAKPOINT); a single step (TRAP_TRACE) and a hardware
+	// breakpoint (TRAP_HWBKPT) name none
+	if (linux_signum == LINUX_SIGTRAP && ctxt != NULL)
+		sig_addr = (sig_code == 2 || sig_code == 4) ? 0 : (unsigned long long) ctxt->uc_mcontext.gregs.pc;
+#endif
 
 	// the exception state that thread_get_state() reports for a fault, as the kernel recorded it in the frame
 	bool has_exception_state = false;
@@ -1061,6 +1114,36 @@ static void sigexc_handler_inner(int linux_signum, struct linux_siginfo* info, s
 	{
 		kern_printf("sigexc: drop signal\n");
 		goto out;
+	}
+
+	// a process traced the signal way (PT_TRACE_ME) stops for its tracer instead, as in XNU, and goes on with the
+	// signal the tracer's PT_CONTINUE gives (0: none). A SIGTRAP always asks: the one an exec raises for a traced
+	// process comes before this process could know it is traced.
+	if (bsd_signum != SIGKILL && (ptrace_traced_hint || bsd_signum == SIGTRAP))
+	{
+		int32_t stop = 0;
+		if (dserver_rpc_ptrace_stop(0, 0, bsd_signum, &stop) >= 0 && stop)
+		{
+			ptrace_traced_hint = true;
+			int32_t deliver = 0;
+			// each thread's stop is its own (two threads may stop at once): one whose stop was not the one the tracer
+			// continued stops again, and the tracer's next wait reports its signal
+			do
+			{
+				LINUX_SYSCALL(__NR_kill, LINUX_SYSCALL0(__NR_getpid), LINUX_SIGSTOP); // the tracer's wait sees it
+				if (dserver_rpc_ptrace_stop(0, 1, bsd_signum, &deliver) < 0)
+					deliver = bsd_signum;
+			}
+			while (deliver == -1);
+			bsd_signum = deliver;
+			if (!bsd_signum)
+			{
+				kern_printf("sigexc: the tracer dropped the signal\n");
+				goto out;
+			}
+		}
+		else
+			ptrace_traced_hint = false;
 	}
 
 	linux_signum = signum_bsd_to_linux(bsd_signum);
