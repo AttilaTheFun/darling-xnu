@@ -115,14 +115,23 @@ static struct wq_kevent_data* wq_event_pending = NULL;
 // x86Sim: kevent batches handed to workqueue threads, matched on return by the
 // events pointer (libpthread passes the same keventlist back). The single
 // wq_event_pending above gets overwritten by ordinary thread requests.
-static struct wq_kevent_data* wq_events_inflight[WQ_MAX_THREADS];
+// x86Sim: a batch is in flight from its thread request on, and requests made while every thread is busy
+// wait in wq_pend: as many as wait there can be in flight beyond the threads' own. With room for the threads'
+// only, a batch whose request came while 64 were in flight was not kept, and when its thread handed its list
+// back, the list was taken for the batch of whichever thread had started last: that batch's events were
+// written over with this thread's changes and its workloop marked as no longer serviced, so a second thread
+// was started on it while the first still ran. Maps makes some 500 workloops as it starts: two threads then
+// drained one workloop's batch, which by then held the first one's returned cancellation of a workloop
+// already disposed of, and libdispatch stopped the process ("resurrection of an object").
+#define WQ_INFLIGHT_MAX (WQ_MAX_THREADS * 9)
+static struct wq_kevent_data* wq_events_inflight[WQ_INFLIGHT_MAX];
 static libsimple_lock_t wq_events_inflight_lock = LIBSIMPLE_LOCK_INITIALIZER;
 
 static void wq_event_inflight_add(struct wq_kevent_data* ev)
 {
 	int i;
 	libsimple_lock_lock(&wq_events_inflight_lock);
-	for (i = 0; i < WQ_MAX_THREADS; i++)
+	for (i = 0; i < WQ_INFLIGHT_MAX; i++)
 	{
 		if (wq_events_inflight[i] == NULL)
 		{
@@ -131,6 +140,8 @@ static void wq_event_inflight_add(struct wq_kevent_data* ev)
 		}
 	}
 	libsimple_lock_unlock(&wq_events_inflight_lock);
+	if (i == WQ_INFLIGHT_MAX)
+		__simple_printf("workq: too many kevent batches in flight\n");
 }
 
 static struct wq_kevent_data* wq_event_inflight_take(const void* events)
@@ -138,7 +149,7 @@ static struct wq_kevent_data* wq_event_inflight_take(const void* events)
 	struct wq_kevent_data* ev = NULL;
 	int i;
 	libsimple_lock_lock(&wq_events_inflight_lock);
-	for (i = 0; i < WQ_MAX_THREADS; i++)
+	for (i = 0; i < WQ_INFLIGHT_MAX; i++)
 	{
 		ev = wq_events_inflight[i];
 		if (ev != NULL && (ev->events == events || ((const char*) events >= (const char*) ev->events
@@ -269,7 +280,7 @@ static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
 	for (i = 0; i < affinity; i++)
 	{
 		// Increase the amount of running threads
-		if (constrained && darling_x86sim_arm64 && wq_event == NULL)
+		if (constrained && wq_event == NULL)
 		{
 			libsimple_lock_lock(&wq_cpend_lock);
 			if (wq_cpend_n < (int) (sizeof(wq_cpend_flags) / sizeof(wq_cpend_flags[0])))
@@ -287,12 +298,70 @@ static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
 	}
 }
 
+// A thread request made while all 64 threads are in use is queued here, as XNU queues it, and started when a worker
+// parks. Blocking the requester in sem_down (as this did) deadlocks when the workers wait for something the requester
+// holds: SpringBoard's main thread, holding FrontBoard's process bootstrap lock, asked for a thread (dispatch_async,
+// through kevent_id, a request that carries its events) while 60 workers waited for that lock; it never ran again
+// and no app could come to the front. (A request's events are the workqueue's own allocation, kept until a thread
+// takes them, as the event manager's pending ones are.)
+static libsimple_lock_t wq_pend_lock = LIBSIMPLE_LOCK_INITIALIZER;
+static struct { int flags; struct wq_kevent_data* event; } wq_pend[WQ_MAX_THREADS * 8];
+static int wq_pend_n = 0;
+
+static void wq_start_one_slot(int flags, struct wq_kevent_data* wq_event);
+
+static void wq_pend_drain(void)
+{
+	for (;;)
+	{
+		int f;
+		struct wq_kevent_data* e;
+		libsimple_lock_lock(&wq_pend_lock);
+		if (wq_pend_n == 0 || !sem_trydown(&workq_sem))
+		{
+			libsimple_lock_unlock(&wq_pend_lock);
+			return;
+		}
+		f = wq_pend[0].flags;
+		e = wq_pend[0].event;
+		for (int k = 1; k < wq_pend_n; k++)
+			wq_pend[k - 1] = wq_pend[k];
+		wq_pend_n--;
+		libsimple_lock_unlock(&wq_pend_lock);
+		wq_start_one_slot(f, e);
+	}
+}
+
 static void wq_start_one(int flags, struct wq_kevent_data* wq_event)
 {
+	if (flags & WQ_FLAG_THREAD_EVENT_MANAGER)
+		wq_dbg_line("mgr-start", (long) wq_event, flags, workq_sem);
+	libsimple_lock_lock(&wq_pend_lock);
+	// (in order: behind those already waiting)
+	if (wq_pend_n > 0 || !sem_trydown(&workq_sem))
 	{
-		if (flags & WQ_FLAG_THREAD_EVENT_MANAGER)
-			wq_dbg_line("mgr-start", (long) wq_event, flags, workq_sem);
+		if (wq_pend_n < (int) (sizeof(wq_pend) / sizeof(wq_pend[0])))
+		{
+			wq_pend[wq_pend_n].flags = flags;
+			wq_pend[wq_pend_n].event = wq_event;
+			wq_pend_n++;
+			libsimple_lock_unlock(&wq_pend_lock);
+			// (a worker may have parked since the semaphore was tried)
+			wq_pend_drain();
+			return;
+		}
+		libsimple_lock_unlock(&wq_pend_lock);
 		sem_down(&workq_sem, -1);
+	}
+	else
+		libsimple_lock_unlock(&wq_pend_lock);
+	wq_start_one_slot(flags, wq_event);
+}
+
+// (with a slot of workq_sem taken)
+static void wq_start_one_slot(int flags, struct wq_kevent_data* wq_event)
+{
+	{
 
 		os_unfair_lock_lock(&workq_parked_lock);
 
@@ -424,8 +493,19 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 			struct wq_kevent_data* returning = wq_event_inflight_take(keventlist);
 			if (returning == NULL)
 			{
-				returning = wq_event_pending;
-				wq_event_pending = NULL;
+				// x86Sim: the batch of the last thread started, when the list handed back is not one in flight:
+				// only if the list is that batch's. Any other batch's servicer is still at work: taking it for
+				// returned here wrote this thread's changes over its events and let its workloop be given to a
+				// second thread (see wq_events_inflight).
+				struct wq_kevent_data* last = wq_event_pending;
+				if (last != NULL && (const char*) keventlist >= (const char*) last->events
+						&& (const char*) keventlist < (const char*) (last->events + last->capacity))
+				{
+					returning = last;
+					wq_event_pending = NULL;
+				}
+				else
+					wq_dbg_line("ret-unknown", (long) keventlist, nkevents, (long) last);
 			}
 
 			if (returning != NULL)
@@ -484,6 +564,7 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 			os_unfair_lock_unlock(&workq_parked_lock);
 			if (wq_flags_constrained(run_flags))
 				wq_cpend_drain();
+			wq_pend_drain();
 
 			// Wait until someone calls WQOPS_QUEUE_REQTHREADS
 			// and wakes us up

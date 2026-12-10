@@ -389,6 +389,13 @@ no_fork:
 						ret = sys_dup2(act->psfaa_filedes, act->psfaa_dup2args.psfad_newfiledes);
 						if (ret < 0)
 							goto fail;
+						if (act->psfaa_filedes == act->psfaa_dup2args.psfad_newfiledes)
+						{
+							// onto itself: the child keeps it (XNU clears its close-on-exec flag)
+							ret = sys_fcntl_nocancel(act->psfaa_filedes, F_GETFD, 0);
+							if (ret >= 0)
+								sys_fcntl_nocancel(act->psfaa_filedes, F_SETFD, ret & ~FD_CLOEXEC);
+						}
 						break;
 
 					case XNU_PSFA_OPEN:

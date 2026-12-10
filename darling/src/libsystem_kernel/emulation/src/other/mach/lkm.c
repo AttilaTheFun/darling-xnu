@@ -137,7 +137,7 @@ void mach_driver_init(const char** applep)
 		// table; otherwise the main thread falls back to the shared zero TSD page, and libpthread
 		// adopts a pthread structure with thread_id 0 (breaking mutex ownership checks).
 		void* (*dyld_get_tsd_base)(void) = NULL;
-		if (_libkernel_functions && _libkernel_functions->dyld_func_lookup)
+		if (darling_libkernel_functions_present() && _libkernel_functions->dyld_func_lookup)
 			_libkernel_functions->dyld_func_lookup("__dyld_get_tsd_base", (void**)&dyld_get_tsd_base);
 		if (dyld_get_tsd_base && !sys_thread_has_tsd_base()) {
 			void* base = dyld_get_tsd_base();

@@ -1,3 +1,4 @@
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatfs.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
 
@@ -63,7 +64,7 @@ long sys_fstatfs64(int fd, struct bsd_statfs64* buf)
 	// point in the prefix view (statfs_fill_mount_info).
 	sprintf(procpath, "/proc/self/fd/%d", fd);
 #ifdef __NR_readlink
-	ret = LINUX_SYSCALL(__NR_readlink, procpath, path, sizeof(path) - 1);
+	ret = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, procpath, path, sizeof(path) - 1);
 #else
 	ret = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, procpath, path, sizeof(path) - 1);
 #endif

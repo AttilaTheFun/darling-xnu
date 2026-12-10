@@ -1,3 +1,4 @@
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/csops.h>
 
 #include <stdint.h>
@@ -98,7 +99,7 @@ static long load_signature(int pid, uint8_t** sig, uint32_t* size, struct sim_en
 	if (rv != 0)
 		return rv < 0 ? -ESRCH : -rv;
 
-	fd = LINUX_SYSCALL(__NR_open, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+	fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
 		return -ENOENT;
 

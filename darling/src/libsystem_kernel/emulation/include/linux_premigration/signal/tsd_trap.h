@@ -47,4 +47,20 @@ static inline bool darling_tsd_trap_decode(uint32_t insn, uint32_t* reg)
 	return true;
 }
 
+// The same for a Darwin read of the system counter (`mrs Xd, CNTVCT_EL0` and its
+// self-synchronized and physical variants), which dyld replaces by
+// `udf #(0xdb00 + d)`. On Apple silicon mach_absolute_time is that counter
+// (24 MHz, timebase 125/3); Darling's is CLOCK_MONOTONIC in nanoseconds (timebase
+// 1/1), so code that reads the counter itself and converts it with
+// mach_timebase_info (JavaScriptCore, VFX) gets Darling's clock from the trap.
+#define DARLING_COUNTER_TRAP_BASE 0x0000DB00u
+
+static inline bool darling_counter_trap_decode(uint32_t insn, uint32_t* reg)
+{
+	if ((insn & DARLING_TSD_TRAP_MASK) != DARLING_COUNTER_TRAP_BASE)
+		return false;
+	*reg = insn & 0x1F;
+	return true;
+}
+
 #endif // _DARLING_TSD_TRAP_H_

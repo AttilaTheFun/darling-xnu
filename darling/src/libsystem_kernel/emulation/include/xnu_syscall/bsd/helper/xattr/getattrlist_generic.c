@@ -1,3 +1,4 @@
+#include <darling/emulation/conversion/stat/types.h>
 #include <sys/stat.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -288,7 +289,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 {
 	int rv;
 	struct linux_stat lst;
-	struct stat64 st;
+	darling_stat64_t st;
 	int objfd = -1; // O_PATH descriptor of the object, for its path and directory contents
 	char fullpath[GETATTR_PATH_MAX];
 	const char* name;
@@ -435,7 +436,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 			4, 4, 4, 4, 4, 4, 8, 16, 16, 8, 8, 8, 16, 4, 4, 20 };
 		static const uint8_t vol_sizes[32] = {
 			4, 4, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 8, 8, 4, 8,
-			8, 32, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 40, 0 };
+			8, 32, 16, 4, 8, 4, 4, 8, 0, 0, 0, 0, 8, 8, 40, 0 };
 		static const uint8_t dir_sizes[6] = { 4, 4, 4, 8, 4, 8 };
 		static const uint8_t file_sizes[14] = { 4, 8, 8, 4, 4, 4, 4, 4, 8, 8, 8, 0, 8, 8 };
 		static const uint8_t ext_sizes[13] = { 0, 0, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8, 4 };
@@ -485,7 +486,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 			// an FSNode for an executable. Use the directory of the fd's Linux path.
 			char procpath[32], lpath[GETATTR_PATH_MAX];
 			__simple_sprintf(procpath, "/proc/self/fd/%d", objfd);
-			long n = LINUX_SYSCALL(__NR_readlink, procpath, lpath, sizeof(lpath) - 1);
+			long n = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, procpath, lpath, sizeof(lpath) - 1);
 			if (n > 0)
 			{
 				lpath[n] = 0;
@@ -679,6 +680,8 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 		getattr_put_u64(&p, (uint64_t) sfs.f_bfree * sfs.f_bsize);
 	if (vol & ATTR_VOL_SPACEAVAIL)
 		getattr_put_u64(&p, (uint64_t) sfs.f_bavail * sfs.f_bsize);
+	if (vol & ATTR_VOL_SPACEUSED) // as XNU packs it (getvolattrlist): after the space available
+		getattr_put_u64(&p, (uint64_t) (sfs.f_blocks - sfs.f_bfree) * sfs.f_bsize);
 	if (vol & ATTR_VOL_MINALLOCATION)
 		getattr_put_u64(&p, sfs.f_bsize);
 	if (vol & ATTR_VOL_ALLOCATIONCLUMP)
@@ -702,8 +705,6 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 	}
 	if (vol & ATTR_VOL_MOUNTFLAGS)
 		getattr_put_u32(&p, sfs.f_flags);
-	if (vol & ATTR_VOL_MOUNTEXTFLAGS) // x86Sim: packed as XNU does, right after the mount flags
-		getattr_put_u32(&p, 0);
 	if (vol & ATTR_VOL_MOUNTEDDEVICE)
 		getattr_put_ref(&p, sfs.f_mntfromname);
 	if (vol & ATTR_VOL_ENCODINGSUSED)
@@ -738,8 +739,8 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 		uint64_t uuid[2] = { sfs.f_fsid, 0 };
 		getattr_put(&p, uuid, sizeof(uuid));
 	}
-	if (vol & ATTR_VOL_SPACEUSED) // x86Sim
-		getattr_put_u64(&p, (uint64_t) (sfs.f_blocks - sfs.f_bfree) * sfs.f_bsize);
+	if (vol & ATTR_VOL_MOUNTEXTFLAGS) // as XNU packs it: after the UUID
+		getattr_put_u32(&p, 0);
 	if (vol & ATTR_VOL_QUOTA_SIZE)
 		getattr_put_u64(&p, 0);
 	if (vol & ATTR_VOL_RESERVED_SIZE)

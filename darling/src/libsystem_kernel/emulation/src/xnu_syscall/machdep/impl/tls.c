@@ -49,7 +49,16 @@ void sys_thread_set_native_tsd_slot_offset(unsigned long offset) {
  * causes a NULL-deref SIGSEGV; returning a zero page makes those reads return 0
  * and lets initialization proceed until pthread installs the real TSD. The
  * page is intentionally 4K-aligned and big enough for the largest TSD index. */
-static void* __attribute__((aligned(4096))) tsd_zero_page[4096 / sizeof(void*)];
+static void* __attribute__((aligned(4096))) tsd_zero_pages[2 * 4096 / sizeof(void*)];
+/* x86Sim: the page handed out is the second of two. A TSD base is the pthread structure's
+ * address plus 0xe0, and code that takes the base for a thread's (the thread's structure is
+ * "base - 0xe0": its fields are written through that) reached below the page while a thread
+ * had no base yet. Below it lay the end of tsd_table: such a write changed the base of
+ * whichever thread had one of the table's last slots, and that thread then read its
+ * thread-specific data through a wild pointer and crashed, also in the signal handler
+ * (seen as a byte 0x2d in the fifth byte of slot 1014's base; Isomer's hosted tests' host,
+ * once in ten runs). The first page takes such writes now. */
+#define tsd_zero_page (&tsd_zero_pages[4096 / sizeof(void*)])
 
 static inline unsigned int tsd_hash(long tid)
 {

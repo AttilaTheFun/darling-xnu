@@ -42,10 +42,16 @@ extern char* strcpy(char* dst, const char* src);
 #endif
 static int reopen_non_symlink(int pfd, int linux_flags)
 {
-	unsigned long st[18]; // Linux x86_64 struct stat (144 bytes); st_mode is the u32 at offset 24
+	// Linux's struct stat (144 bytes on x86-64, 128 on arm64): st_mode is the u32 at offset 24 on x86-64 and at 16 on
+	// arm64 (its generic layout); reading x86-64's on arm64 took st_uid, and every O_SYMLINK open stayed O_PATH
+	unsigned long st[18];
 	if (LINUX_SYSCALL(__NR_fstat, pfd, st) < 0)
 		return pfd;
+#if defined(__aarch64__)
+	unsigned int fmt = ((unsigned int*) st)[4] & 0170000;
+#else
 	unsigned int fmt = ((unsigned int*) st)[6] & 0170000;
+#endif
 	if (fmt != 0100000 && fmt != 0040000) // S_IFREG, S_IFDIR
 		return pfd;
 	char path[32];

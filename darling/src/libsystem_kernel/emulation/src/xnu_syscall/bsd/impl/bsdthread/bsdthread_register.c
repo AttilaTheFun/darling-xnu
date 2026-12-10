@@ -194,7 +194,11 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 	sigexc_thread_setup();
 	// x86Sim: remember where this thread entered _start_wqthread, so a reused thread can
 	// re-enter on the same (empty) stack, see wqueue_entry_point_asm_jump_entry_stack
+#if defined(__x86_64__)
 	__asm__ __volatile__ ("movq %%rsp, %0" : "=r"(sp));
+#elif defined(__aarch64__)
+	__asm__ __volatile__ ("mov %0, sp" : "=r"(sp));
+#endif
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_ENTRY_SP, sp);
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_FLAGS, reuse); // x86Sim: see wq_mgr_* in workq_kernreturn.c
 	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
@@ -211,6 +215,7 @@ void wqueue_entry_point_asm_jump_entry_stack(void* self, int thread_port, void* 
 	if (entry_sp == 0)
 		wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
 
+#if defined(__x86_64__)
 	register void* arg1 asm("rdi") = self;
 	register int   arg2 asm("esi") = thread_port;
 	register void* arg3 asm("rdx") = stackaddr;
@@ -227,6 +232,24 @@ void wqueue_entry_point_asm_jump_entry_stack(void* self, int thread_port, void* 
 		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
 		[sp] "r"(sp), [entry] "r"(entry)
 	);
+#elif defined(__aarch64__)
+	register void* arg1 asm("x0") = self;
+	register long  arg2 asm("x1") = thread_port;
+	register void* arg3 asm("x2") = stackaddr;
+	register void* arg4 asm("x3") = item;
+	register long  arg5 asm("x4") = reuse;
+	register long  arg6 asm("x5") = nevents;
+	register uintptr_t sp asm("x9") = entry_sp;
+	register void* entry asm("x10") = wqueue_entry_point;
+
+	__asm__ __volatile__ (
+		"mov sp, %[sp]\n"
+		"br %[entry]\n"
+		::
+		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
+		[sp] "r"(sp), [entry] "r"(entry)
+	);
+#endif
 	__builtin_unreachable();
 }
 

@@ -25,6 +25,10 @@ long sys_faccessat(int fd, const char* filename, int amode, int flag)
 	vc.flags = (flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW;
 	vc.dfd = atfd(fd);
 
+	// XNU answers EFAULT for a NULL path (os_variant asks access(NULL) when IPHONE_SIMULATOR_ROOT is unset)
+	if (!filename)
+		return -EFAULT;
+
 	strcpy(vc.path, filename);
 
 	ret = vchroot_expand(&vc);

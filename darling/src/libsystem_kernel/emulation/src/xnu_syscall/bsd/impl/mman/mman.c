@@ -71,8 +71,12 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
 
 	// if (flags & MAP_32BIT)
 	// 	linux_flags |= LINUX_MAP_32BIT;
+	// x86Sim: XNU keeps no commit account, so an anonymous mapping of any size succeeds and costs memory only as its
+	// pages are touched. Linux's default heuristic (vm.overcommit_memory = 0) refuses a writable private mapping
+	// larger than the machine's memory and swap unless it is MAP_NORESERVE: WebKit's WebContent reserves its
+	// Gigacage (more than a small machine has) when it starts and traps when that fails, so a WKWebView stayed empty.
 	if (flags & MAP_ANON)
-		linux_flags |= LINUX_MAP_ANONYMOUS;
+		linux_flags |= LINUX_MAP_ANONYMOUS | LINUX_MAP_NORESERVE;
 	if (flags & MAP_FIXED)
 		linux_flags |= LINUX_MAP_FIXED;
 	if (flags & MAP_FIXED_NOREPLACE)

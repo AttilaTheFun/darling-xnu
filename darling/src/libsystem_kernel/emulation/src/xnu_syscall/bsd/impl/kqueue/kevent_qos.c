@@ -630,7 +630,11 @@ extern void __simple_fprintf(int fd, const char* format, ...);
  *   ownership tracking.
  * A servicer that calls kevent_id with an event list receives queued events.
  */
-#define WL_MAX 256
+// x86Sim: 256 was too few: Maps has some 500 workloops with a thread request or a servicer at once as it starts
+// (one for each of its XPC connections and queues), kevent_id answered the 257th with ENOMEM, and libdispatch
+// stops the process on that (_dispatch_event_loop_poke, "unexpected error from kernel"). An entry that is not
+// touched costs no memory.
+#define WL_MAX 2048
 #define WL_EVENTS 64
 #define WL_WAITERS 64
 

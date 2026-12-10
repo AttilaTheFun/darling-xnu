@@ -1,4 +1,5 @@
 
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include "name_equivalence.h"
 #ifdef TEST
@@ -44,6 +45,10 @@ typedef struct stat stat_t;
 #	include <darling/emulation/conversion/common_at.h>
 
 #include <darlingserver/rpc.h>
+
+#ifndef __NR_openat2
+#define __NR_openat2 437 // the same on every Linux architecture
+#endif
 
 typedef struct linux_stat stat_t;
 
@@ -121,7 +126,7 @@ int __darling_vchroot(int dfd)
 	__simple_sprintf(buf, "/proc/self/fd/%d", dfd);
 
 	#if defined(__NR_readlink)
-		rv = LINUX_SYSCALL(__NR_readlink, buf, prefix_path, sizeof(prefix_path) - 1);
+		rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, prefix_path, sizeof(prefix_path) - 1);
 	#else
 		rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, prefix_path, sizeof(prefix_path) - 1);
 	#endif
@@ -253,7 +258,7 @@ static int vch_resolve(const char* path, bool in_prefix, bool follow, char* out,
 	}
 	char buf[50];
 	__simple_sprintf(buf, "/proc/self/fd/%d", fd);
-	int rv = LINUX_SYSCALL(__NR_readlink, buf, out, outsize - 1);
+	int rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, out, outsize - 1);
 	LINUX_SYSCALL(__NR_close, fd);
 	if (rv <= 0 || rv >= outsize - 1)
 		return VCH_FALLBACK;
@@ -442,7 +447,7 @@ int vchroot_expand(struct vchroot_expand_args* args)
 			strcpy(buf, "/proc/self/cwd");
 
 		#if defined(__NR_readlink)
-			int rv = LINUX_SYSCALL(__NR_readlink, buf, ctxt.current_path, sizeof(ctxt.current_path) - 1);
+			int rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, ctxt.current_path, sizeof(ctxt.current_path) - 1);
 		#else
 			int rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, ctxt.current_path, sizeof(ctxt.current_path) - 1);
 		#endif
@@ -591,7 +596,7 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 						ctxt->current_path[prevlen-1] = '\0';
 						
 						#if defined(__NR_open)
-							int dfd = LINUX_SYSCALL(__NR_open, (prevlen > 1) ? ctxt->current_path : "/", LINUX_O_RDONLY);
+							int dfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, (prevlen > 1) ? ctxt->current_path : "/", LINUX_O_RDONLY, 0);
 						#else
 							int dfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, (prevlen > 1) ? ctxt->current_path : "/", LINUX_O_RDONLY);
 						#endif
@@ -643,7 +648,7 @@ done_getdents:
 							int rv;
 
 							#if defined(__NR_readlink)
-								rv = LINUX_SYSCALL(__NR_readlink, ctxt->current_path, link, sizeof(link) - 1);
+								rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, ctxt->current_path, link, sizeof(link) - 1);
 							#else
 								rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, ctxt->current_path, link, sizeof(link) - 1);
 							#endif
@@ -760,7 +765,7 @@ int vchroot_fdpath(struct vchroot_fdpath_args* args)
 	__simple_sprintf(buf, "/proc/self/fd/%d", args->fd);
 
 	#if defined(__NR_readlink)
-		int rv = LINUX_SYSCALL(__NR_readlink, buf, link, sizeof(link) - 1);
+		int rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, link, sizeof(link) - 1);
 	#else
 		int rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, link, sizeof(link) - 1);
 	#endif

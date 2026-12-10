@@ -20,6 +20,7 @@ int inotify_init (void)
 
 		return rv;
 	#else
-		inotify_init1(0);
+		// (returned: without it the caller got whatever the register held, and arm64 Linux has only inotify_init1)
+		return inotify_init1(0);
 	#endif
 }

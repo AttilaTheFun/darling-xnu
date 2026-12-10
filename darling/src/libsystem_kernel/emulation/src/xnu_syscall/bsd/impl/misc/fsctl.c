@@ -1,3 +1,5 @@
+#include <darling/emulation/conversion/stat/types.h>
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/fsctl.h>
 
 #include <sys/errno.h>
@@ -71,7 +73,7 @@ static int syncroot_realpath(const char* lpath, char* buf, int size)
 			buf[i] = lpath[i];
 		return n;
 	}
-	long n = LINUX_SYSCALL(__NR_readlink, lpath, buf, size - 1);
+	long n = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, lpath, buf, size - 1);
 	if (n <= 0)
 		return -1;
 	buf[n] = 0;
@@ -117,7 +119,7 @@ struct apfs_dir_stats_req { uint64_t flags, num_children, total_size, chained_ke
 #define DIRSTAT_MAX_DEPTH 32
 #define DIRSTAT_MAX_ENTRIES 50000
 
-// Linux struct stat (x86_64): st_ino at 8, st_mode at 24, st_size at 48, st_ctim at 104
+// Linux struct stat: st_ino at 8, st_mode at 24 (x86-64) or 16 (arm64), st_size at 48, st_ctim at 104
 static int dirstat_lstat(int dfd, const char* name, uint64_t* ino, uint32_t* mode, uint64_t* size, uint64_t* ctime_ns)
 {
 	unsigned long st[18];
@@ -125,7 +127,11 @@ static int dirstat_lstat(int dfd, const char* name, uint64_t* ino, uint32_t* mod
 	if (LINUX_SYSCALL(__NR_newfstatat, dfd, name, st, dfd == -100 ? 0 : 0x100 /* AT_SYMLINK_NOFOLLOW */) < 0)
 		return -1;
 	*ino = st[1];
+#if defined(__aarch64__)
+	*mode = ((unsigned int*) st)[4];
+#else
 	*mode = ((unsigned int*) st)[6];
+#endif
 	*size = st[6];
 	*ctime_ns = st[13] * 1000000000ull + st[14];
 	return 0;
@@ -307,8 +313,8 @@ long sys_fsctl(const char* path, unsigned long cmd, void* data, unsigned int opt
 
 long sys_ffsctl(int fd, unsigned long cmd, void* data, unsigned int options)
 {
-	uint64_t st[32];   // a Darwin struct stat64 (144 bytes); only whether fd is valid matters
-	long rv = sys_fstat64(fd, (struct stat64*) st);
+	uint64_t st[32];   // a Darwin darling_stat64_t (144 bytes); only whether fd is valid matters
+	long rv = sys_fstat64(fd, (darling_stat64_t*) st);
 	if (rv < 0)
 		return rv;
 	char buf[32];

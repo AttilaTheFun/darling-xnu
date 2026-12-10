@@ -67,6 +67,9 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 
 		sigset_bsd_to_linux(&nsa->sa_mask, &sa.sa_mask);
 		sa.sa_flags = sigflags_bsd_to_linux(nsa->sa_flags) | LINUX_SA_RESTORER;
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__arm64__)
+		sa.sa_flags |= LINUX_SA_ONSTACK; // red zone: always the alternate stack
+#endif
 		sa.sa_restorer = sig_restorer;
 
 		ret = LINUX_SYSCALL(__NR_rt_sigaction, linux_signum,
@@ -159,6 +162,9 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 
 		sigset_bsd_to_linux(&nsa->sa_mask, &sa.sa_mask);
 		sa.sa_flags = sigflags_bsd_to_linux(nsa->sa_flags) | LINUX_SA_RESTORER;
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__arm64__)
+		sa.sa_flags |= LINUX_SA_ONSTACK; // red zone: always the alternate stack
+#endif
 		sa.sa_restorer = sig_restorer;
 	}
 

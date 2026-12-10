@@ -40,7 +40,7 @@ long sys_dup2(int fd_from, int fd_to)
 		// But we don't really have a choice.
 		ret = LINUX_SYSCALL(__NR_dup3, fd_from, fd_to, 0);
 
-		if (ret == LINUX_EINVAL && fd_from == fd_to)
+		if (ret == -LINUX_EINVAL && fd_from == fd_to)
 			ret = fd_to;
 	#endif
 	if (ret < 0)
