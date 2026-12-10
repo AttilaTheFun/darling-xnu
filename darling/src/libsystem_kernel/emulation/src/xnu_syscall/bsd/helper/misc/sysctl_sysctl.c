@@ -4,6 +4,8 @@
 #include <sys/errno.h>
 
 #include <darlingserver/rpc.h>
+extern int __darling_own_task_is_64_bit(int pid, bool* is_64_bit);
+extern int __darling_own_executable_path(int pid, char* buffer, uint64_t size, uint64_t* length);
 
 enum {
 	_PROC_CPUTYPE = 1000,
@@ -25,7 +27,7 @@ sysctl_handler(handle_proc_cputype)
 		return -ENOENT;
 
 	bool is64bit;
-	if (dserver_rpc_task_is_64_bit(name[2], &is64bit) < 0) {
+	if (__darling_own_task_is_64_bit(name[2], &is64bit) < 0) {
 		return -ENOENT;
 	}
 

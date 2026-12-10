@@ -113,9 +113,13 @@ long sys_bsdthread_register(void* thread_start, void* wqthread, int pthsize,
 // Before you make any changes to the assembly code, I strongly recommend looking at the `_thread_start`
 // code. `_thread_start` does not follow the usual calling conventions you would expect. You can find the
 // source in `libpthread/src/pthread_asm.S`.
+void (*__darling_thread_adopt_hook)(void* self, int workqueue) = 0;
+
 void pthread_entry_point_wrapper(void* self, int thread_port, void* funptr,
 		void* funarg, unsigned long stack_addr, unsigned int flags)
 {
+	if (__darling_thread_adopt_hook)
+		__darling_thread_adopt_hook(self, 0);
 	sigexc_thread_setup();
 
 	set_thread_handles((uintptr_t) self);
@@ -191,6 +195,8 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 {
 	uintptr_t sp;
 
+	if (__darling_thread_adopt_hook)
+		__darling_thread_adopt_hook(self, 1);
 	sigexc_thread_setup();
 	// x86Sim: remember where this thread entered _start_wqthread, so a reused thread can
 	// re-enter on the same (empty) stack, see wqueue_entry_point_asm_jump_entry_stack

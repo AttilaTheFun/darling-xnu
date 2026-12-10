@@ -26,6 +26,8 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/readlink.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getegid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
@@ -39,6 +41,8 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readline.h>
 
 #include <darlingserver/rpc.h>
+extern int __darling_own_task_is_64_bit(int pid, bool* is_64_bit);
+extern int __darling_own_executable_path(int pid, char* buffer, uint64_t size, uint64_t* length);
 // upstream's descriptor info (PROC_PIDLISTFDS, proc_pidfdinfo)
 extern void* malloc(__SIZE_TYPE__ size);
 extern void free(void* ptr);
@@ -80,7 +84,7 @@ static long _proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int32
 	if (type < PROC_ALL_PIDS || type > PROC_KDBG_ONLY)
 		return -EINVAL;
 	if (uid == -1)
-		uid = sys_getuid();
+		uid = sys_geteuid();
 
 	fd = sys_open_nocancel("/proc", BSD_O_RDONLY | BSD_O_DIRECTORY, 0);
 	if (fd < 0)
@@ -274,6 +278,21 @@ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
 				return r;
 			return sig;
 		}
+		case 0x11: // PROC_INFO_CALL_SIGNAL_AUDITTOKEN (the signal is `flavor`; the buffer is the token)
+		case 0x12: // PROC_INFO_CALL_TERMINATE_AUDITTOKEN
+		case 0x13: // PROC_INFO_CALL_DELEGATE_SIGNAL (the buffer is two tokens: who asked, then the process)
+		case 0x14: // PROC_INFO_CALL_DELEGATE_TERMINATE
+		{
+			bool delegate = callnum >= 0x13;
+			if (buffer == NULL || bufsize < (delegate ? 64 : 32))
+				return -EINVAL;
+			int target = (int) ((const uint32_t*) buffer)[(delegate ? 8 : 0) + 5]; // (a token's sixth word is the pid)
+			if (target <= 0 || target == (int) sys_getpid())
+				return -EPERM;
+			if (callnum == 0x11 || callnum == 0x13)
+				return sys_kill(target, (int) flavor, 1);
+			return sys_proc_info(7 /* PROC_INFO_CALL_TERMINATE */, target, 0, 0, NULL, 0);
+		}
 		case 9: // PROC_INFO_CALL_PIDRUSAGE: proc_pid_rusage (x86Sim Align 1)
 			return x86sim_pid_rusage(pid, flavor, buffer);
 		case 3: // proc_pidfdinfo
@@ -418,7 +437,7 @@ uint32_t _proc_platform(int32_t pid)
 	long long slice = 0;
 	int fd;
 
-	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
+	if (__darling_own_executable_path(pid, path, sizeof(path), &fullLength) != 0)
 		return 0;
 	fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
@@ -477,7 +496,7 @@ static int _proc_exe_uuid(int32_t pid, unsigned char uuid[16])
 	long long slice = 0;
 	int fd, ret = -1;
 
-	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
+	if (__darling_own_executable_path(pid, path, sizeof(path), &fullLength) != 0)
 		return -1;
 	fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
@@ -826,15 +845,15 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 
 	if (uid == -1)
 	{
-		uid = sys_getuid();
-		gid = sys_getgid();
+		uid = sys_geteuid();
+		gid = sys_getegid();
 	}
 	info->pbsi_uid = info->pbsi_ruid = info->pbsi_svuid = uid;
 	info->pbsi_gid = info->pbsi_rgid = info->pbsi_svgid = gid;
 
 	// 32/64 bit detection
 	bool is_64_bit;
-	if (dserver_rpc_task_is_64_bit(pid, &is_64_bit) < 0) {
+	if (__darling_own_task_is_64_bit(pid, &is_64_bit) < 0) {
 		is_64_bit = false;
 	}
 	if (is_64_bit)
@@ -1826,7 +1845,7 @@ static long _proc_pidinfo_pathinfo(int32_t pid, void* buffer, int32_t bufsize)
 	struct vchroot_unexpand_args args;
 	uint64_t fullLength;
 
-	int rv = dserver_rpc_get_executable_path(pid, args.path, sizeof(args.path), &fullLength);
+	int rv = __darling_own_executable_path(pid, args.path, sizeof(args.path), &fullLength);
 
 	if (rv < 0) 
 	{

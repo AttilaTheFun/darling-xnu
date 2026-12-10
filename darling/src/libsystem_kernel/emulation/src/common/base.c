@@ -51,6 +51,22 @@ long __unknown_syscall_machdep(int nr, ...)
 VISIBLE
 int __linux_syscall(int nr, long a1, long a2, long a3, long a4, long a5, long a6)
 {
+#if defined(__aarch64__)
+	// getcpu from the thread's rseq area (mldr: its distance from the thread pointer, and a mark, in the commpage)
+	if (nr == __NR_getcpu && a1 && *(const unsigned long*) 0xFFFFFCFE8ul == 0x7273657120757063ul)
+	{
+		unsigned long tp;
+		__asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+		const int cpu = *(const int*) (tp + *(const long*) 0xFFFFFCFE0ul + 4); // struct rseq: cpu_id
+		if (cpu >= 0)
+		{
+			*(unsigned int*) a1 = (unsigned int) cpu;
+			if (a2)
+				*(unsigned int*) a2 = 0;
+			return 0;
+		}
+	}
+#endif
 	return linux_syscall(a1, a2, a3, a4, a5, a6, nr);
 }
 

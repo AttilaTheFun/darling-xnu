@@ -394,9 +394,10 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 	if (!fullpath[0])
 		common &= ~ATTR_CMN_FULLPATH;
 	cmnext &= ATTR_CMNEXT_LINKID | ATTR_CMNEXT_NOFIRMLINKPATH | ATTR_CMNEXT_REALDEVID
-		| ATTR_CMNEXT_REALFSID | ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_EXT_FLAGS | ATTR_CMNEXT_CLONEID;
+		| ATTR_CMNEXT_REALFSID | ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_EXT_FLAGS | ATTR_CMNEXT_CLONEID
+		| ATTR_CMNEXT_RELPATH | ATTR_CMNEXT_RECURSIVE_GENCOUNT | ATTR_CMNEXT_ATTRIBUTION_TAG | ATTR_CMNEXT_CLONE_REFCNT;
 	if (!fullpath[0])
-		cmnext &= ~ATTR_CMNEXT_NOFIRMLINKPATH;
+		cmnext &= ~(ATTR_CMNEXT_NOFIRMLINKPATH | ATTR_CMNEXT_RELPATH);
 
 	memset(&sfs, 0, sizeof(sfs));
 	if (vol && (objfd < 0 || sys_fstatfs64(objfd, &sfs) < 0))
@@ -750,7 +751,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 		// vol_attributes_attr_t: valid and native attribute_set_t
 		uint32_t attrs[10] = {
 			ATTR_CMN_VALIDMASK & ~(ATTR_CMN_EXTENDED_SECURITY | ATTR_CMN_UUID | ATTR_CMN_GRPUUID | ATTR_CMN_ERROR),
-			ATTR_VOL_VALIDMASK, ATTR_DIR_VALIDMASK, ATTR_FILE_VALIDMASK & ~ATTR_FILE_DATAEXTENTS, 0,
+			ATTR_VOL_VALIDMASK, ATTR_DIR_VALIDMASK, ATTR_FILE_VALIDMASK & ~ATTR_FILE_DATAEXTENTS, ATTR_CMNEXT_VALIDMASK,
 		};
 		memcpy(&attrs[5], attrs, 5 * sizeof(uint32_t));
 		getattr_put(&p, attrs, sizeof(attrs));
@@ -827,7 +828,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 		getattr_put_u64(&p, 0);
 
 	if (cmnext & ATTR_CMNEXT_RELPATH)
-		getattr_put_ref(&p, "");
+		getattr_put_ref(&p, fullpath);
 	if (cmnext & ATTR_CMNEXT_PRIVATESIZE)
 		getattr_put_u64(&p, 0);
 	if (cmnext & ATTR_CMNEXT_LINKID)
@@ -850,7 +851,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 	if (cmnext & ATTR_CMNEXT_ATTRIBUTION_TAG)
 		getattr_put_u64(&p, 0);
 	if (cmnext & ATTR_CMNEXT_CLONE_REFCNT)
-		getattr_put_u32(&p, 0);
+		getattr_put_u32(&p, 1); // a file that is no clone has one reference
 
 	if (objfd >= 0)
 		close_internal(objfd);

@@ -10,6 +10,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/simple.h>
+#include <darling/emulation/common/guarded/table.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
@@ -363,6 +364,8 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 		case F_SETFD:
 			if (arg & ~FD_CLOEXEC)
 				return -EINVAL;
+			if (guard_table_check(fd, guard_flag_prevent_close))
+				return 0; // the emulation's own descriptors keep their flags
 			break;
 		case F_SETFL:
 			arg = oflags_bsd_to_linux(arg);
@@ -491,6 +494,16 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 			if (arg)
 				LINUX_SYSCALL(__NR_fadvise64, fd, 0, 0, 4 /* POSIX_FADV_DONTNEED */);
 			return 0;
+		}
+		case 73: // F_SETNOSIGPIPE
+		{
+			long set = socket_nosigpipe_set(fd, arg != 0);
+			return set == -ENOTSOCK ? 0 : set;
+		}
+		case 74: // F_GETNOSIGPIPE
+		{
+			int on = 0;
+			return socket_nosigpipe_get(fd, &on) == 0 && on ? 1 : 0;
 		}
 		case F_GETPROTECTIONCLASS:
 		case F_SETPROTECTIONCLASS:

@@ -10,5 +10,13 @@
 
 long sys_setegid(int egid)
 {
-	return __setuidgid(-1, egid);
+	int32_t now = -1, uid_kept = -1, real_kept = -1;
+	__getuidgid(NULL, &now);
+	__getrealids(&uid_kept, &real_kept);
+	int32_t real = real_kept != -1 ? real_kept : now;
+	long ret = __setuidgid(-1, egid);
+	if (ret == 0) {
+		__setrealids(uid_kept, real != egid ? real : -1);
+	}
+	return ret;
 }

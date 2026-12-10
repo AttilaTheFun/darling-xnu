@@ -26,6 +26,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchmod.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchown.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/unlinkat.h>
 
 // x86Sim: clonefileat as fclonefileat on the opened source: a copy (copy_file_range reflinks where the Linux file
@@ -196,7 +197,7 @@ long sys_fclonefileat(int src_fd, int dest_fd, const char* dest_path, uint32_t f
     }
 
     if (!(flags & XNU_CLONE_NOOWNERCOPY)) {
-        long current_uid = sys_getuid();
+        long current_uid = sys_geteuid();
 
         if (current_uid != 0 && current_uid != st.st_uid) {
             ret = -EPERM;

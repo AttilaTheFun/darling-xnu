@@ -10,7 +10,10 @@
 
 long sys_getgid(void)
 {
-	int32_t gid;
+	int32_t gid, real_kept = -1;
+	__getrealids(NULL, &real_kept);
+	if (real_kept != -1)
+		return (uint32_t) real_kept;
 	__getuidgid(NULL, &gid);
 	// uid_t/gid_t are unsigned: return the value zero-extended, so that
 	// ids such as -2 (nobody) are not taken for -errno.

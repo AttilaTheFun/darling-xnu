@@ -10,6 +10,8 @@
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/conversion/stat/dev.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getegid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
 
 void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
@@ -18,8 +20,8 @@ void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
 	stat->st_ino = lstat->st_ino;
-	stat->st_uid = /*lstat->st_uid*/ sys_getuid();
-	stat->st_gid = /*lstat->st_gid*/ sys_getgid();
+	stat->st_uid = /*lstat->st_uid*/ sys_geteuid();
+	stat->st_gid = /*lstat->st_gid*/ sys_getegid();
 	if (S_ISCHR(lstat->st_mode) || S_ISBLK(lstat->st_mode))
 		stat->st_rdev = dev_linux_to_bsd(lstat->st_rdev);
 	else
@@ -42,8 +44,8 @@ void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat)
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
 	stat->st_ino = lstat->st_ino;
-	stat->st_uid = /*lstat->st_uid*/ sys_getuid();
-	stat->st_gid = /*lstat->st_gid*/ sys_getgid();
+	stat->st_uid = /*lstat->st_uid*/ sys_geteuid();
+	stat->st_gid = /*lstat->st_gid*/ sys_getegid();
 	if (S_ISCHR(lstat->st_mode) || S_ISBLK(lstat->st_mode))
 		stat->st_rdev = dev_linux_to_bsd(lstat->st_rdev);
 	else

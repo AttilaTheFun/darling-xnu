@@ -16,6 +16,10 @@
 static libsimple_rwlock_t uidgid_rwlock = LIBSIMPLE_RWLOCK_INITIALIZER;
 static int32_t stored_uid = -1;
 static int32_t stored_gid = -1;
+// the real user and group IDs while they differ from the effective ones, as the server keeps them (it did keep them
+// here, real_uid_kept, until an exec had to keep them too): -1 none kept, -2 not fetched yet
+static int32_t kept_uid = -2;
+static int32_t kept_gid = -2;
 
 void __getuidgid(int32_t* uid, int32_t* gid) {
 	int32_t tmp_uid = -1;
@@ -77,9 +81,62 @@ long __setuidgid(int32_t uid, int32_t gid) {
 	return ret;
 };
 
+void __getrealids(int32_t* uid, int32_t* gid) {
+	libsimple_rwlock_lock_write(&uidgid_rwlock);
+	if (kept_uid == -2) {
+		if (dserver_rpc_real_ids(0, -1, -1, &kept_uid, &kept_gid) < 0) {
+			kept_uid = kept_gid = -1;
+		}
+	}
+	if (uid) {
+		*uid = kept_uid;
+	}
+	if (gid) {
+		*gid = kept_gid;
+	}
+	libsimple_rwlock_unlock_write(&uidgid_rwlock);
+};
+
+long __setrealids(int32_t uid, int32_t gid) {
+	int32_t old_uid, old_gid;
+	libsimple_rwlock_lock_write(&uidgid_rwlock);
+	int ret = dserver_rpc_real_ids(1, uid, gid, &old_uid, &old_gid);
+	if (ret == 0) {
+		kept_uid = uid;
+		kept_gid = gid;
+	}
+	libsimple_rwlock_unlock_write(&uidgid_rwlock);
+	return ret < 0 ? errno_linux_to_bsd(ret) : 0;
+};
+
+long __seteuid_keeping_real(int32_t euid) {
+	int32_t now = -1, real_kept = -1, gid_kept = -1;
+	__getuidgid(&now, NULL);
+	__getrealids(&real_kept, &gid_kept);
+	int32_t real = real_kept != -1 ? real_kept : now;
+	long ret = __setuidgid(euid, -1);
+	if (ret == 0) {
+		__setrealids(real != euid ? real : -1, gid_kept);
+	}
+	return ret;
+};
+
+long __setuid_real_too(int32_t uid) {
+	long ret = __setuidgid(uid, -1);
+	if (ret == 0) {
+		int32_t gid_kept = -1;
+		__getrealids(NULL, &gid_kept);
+		__setrealids(-1, gid_kept);
+	}
+	return ret;
+};
+
 long sys_getuid(void)
 {
-	int32_t uid;
+	int32_t uid, real_kept = -1;
+	__getrealids(&real_kept, NULL);
+	if (real_kept != -1)
+		return (uint32_t) real_kept;
 	__getuidgid(&uid, NULL);
 	// uid_t/gid_t are unsigned: return the value zero-extended, so that
 	// ids such as -2 (nobody) are not taken for -errno.

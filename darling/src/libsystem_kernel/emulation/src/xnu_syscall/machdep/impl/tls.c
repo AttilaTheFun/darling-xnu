@@ -14,8 +14,10 @@
 // Instead, we use a small open-addressed hash table keyed by Linux tid (from gettid).
 // This is slower than a register but works correctly without TLV.
 
-#define TSD_TABLE_BITS 10
-#define TSD_TABLE_SIZE (1u << TSD_TABLE_BITS)  /* 1024; > expected max thread count */
+#define TSD_TABLE_BITS 12
+/* an entry whose thread has ended: a search goes past it, a new thread may take it */
+#define TSD_GIVEN_BACK (-1L)
+#define TSD_TABLE_SIZE (1u << TSD_TABLE_BITS)  /* 4096: threads alive at once */
 
 struct tsd_entry {
 	long tid;       /* Linux tid; 0 means empty slot */
@@ -111,17 +113,53 @@ void* sys_thread_get_tsd_base(void)
 static void tsd_set(long tid, void* base)
 {
 	unsigned int i = tsd_hash(tid);
+	/* the thread's own entry, if it has one */
 	for (unsigned int step = 0; step < TSD_TABLE_SIZE; step++)
 	{
 		struct tsd_entry* e = &tsd_table[(i + step) & (TSD_TABLE_SIZE - 1)];
-		if (e->tid == tid || __sync_bool_compare_and_swap(&e->tid, 0, tid))
+		long entry_tid = e->tid;
+		if (entry_tid == tid)
+		{
+			e->base = base;
+			return;
+		}
+		if (entry_tid == 0)
+			break;
+	}
+	/* else the first entry that is free or given back */
+	for (unsigned int step = 0; step < TSD_TABLE_SIZE; step++)
+	{
+		struct tsd_entry* e = &tsd_table[(i + step) & (TSD_TABLE_SIZE - 1)];
+		long entry_tid = e->tid;
+		if ((entry_tid == 0 || entry_tid == TSD_GIVEN_BACK) && __sync_bool_compare_and_swap(&e->tid, entry_tid, tid))
 		{
 			e->base = base;
 			return;
 		}
 	}
-	/* Table full; this would only happen with > 1024 concurrent threads.
-	 * Real Darwin TSD never spills, so behavior is undefined here. */
+	/* Table full: more threads alive at once than it has entries. */
+}
+
+/* The calling thread's entry goes back (bsdthread_terminate: the thread's last call). Its base first, then the
+ * mark, so that a new thread that takes the entry finds no base until it has set its own. */
+void sys_thread_clear_tsd_base(void)
+{
+	long tid = current_tid();
+	unsigned int i = tsd_hash(tid);
+	publish_native_tsd_slot((void*) 0);
+	for (unsigned int step = 0; step < TSD_TABLE_SIZE; step++)
+	{
+		struct tsd_entry* e = &tsd_table[(i + step) & (TSD_TABLE_SIZE - 1)];
+		long entry_tid = e->tid;
+		if (entry_tid == tid)
+		{
+			e->base = (void*) 0;
+			__atomic_store_n(&e->tid, TSD_GIVEN_BACK, __ATOMIC_RELEASE);
+			return;
+		}
+		if (entry_tid == 0)
+			return;
+	}
 }
 
 /* Whether the calling thread has a TSD base registered in this copy of the table

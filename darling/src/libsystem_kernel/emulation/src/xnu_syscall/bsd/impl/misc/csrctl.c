@@ -15,11 +15,18 @@
 // what `csrutil disable` sets). Darling only reports it: nothing here
 // protects any file.
 static int active_config(uint32_t* config) {
-	dserver_system_config_t system_config;
-	int ret = dserver_rpc_get_system_config(&system_config, sizeof(system_config));
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-	*config = system_config.csr_active_config;
+	static uint32_t known_config;
+	static int config_known;
+	if (!__atomic_load_n(&config_known, __ATOMIC_ACQUIRE))
+	{
+		dserver_system_config_t system_config;
+		int ret = dserver_rpc_get_system_config(&system_config, sizeof(system_config));
+		if (ret < 0)
+			return errno_linux_to_bsd(ret);
+		known_config = system_config.csr_active_config;
+		__atomic_store_n(&config_known, 1, __ATOMIC_RELEASE);
+	}
+	*config = known_config;
 	return 0;
 }
 

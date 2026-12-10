@@ -850,6 +850,14 @@ static void wl_returned(struct wq_kevent_data* data)
 			KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_ERROR_EVENTS);
 	if (nerr < 0)
 		nerr = 0;
+	{
+		// (a knote that is gone already was to be deleted: nothing to say)
+		int kept = 0;
+		for (int i = 0; i < nerr; i++)
+			if (!((errors[i].flags & EV_DELETE) && (errors[i].flags & EV_ERROR) && errors[i].data == ENOENT))
+				errors[kept++] = errors[i];
+		nerr = kept;
+	}
 
 	libsimple_lock_lock(&wl_lock);
 	// the servicer is never the owner (XNU kqueue_threadreq_bind)

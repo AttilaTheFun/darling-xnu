@@ -43,9 +43,19 @@ static void rpc_unguard(int fd) {
 	guard_table_remove(fd);
 };
 
+extern void (*__darling_thread_adopt_hook)(void* self, int workqueue);
+
+// the TSD base "the kernel" gives a new thread: Darling's libpthread's, or, for applehost, the kernel side's own
+static void applehost_set_tsd_base(void* base, int unused)
+{
+	sys_thread_set_tsd_base(base, unused);
+	if (__darling_thread_adopt_hook)
+		__darling_thread_adopt_hook(base, 0 | 2);
+}
+
 static const struct darling_thread_create_callbacks callbacks = {
 	.thread_self_trap = &thread_self_trap_impl,
-	.thread_set_tsd_base = &sys_thread_set_tsd_base,
+	.thread_set_tsd_base = &applehost_set_tsd_base,
 	.rpc_guard = rpc_guard,
 	.rpc_unguard = rpc_unguard,
 };

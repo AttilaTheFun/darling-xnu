@@ -22,6 +22,9 @@ int semaphore_signal_trap_impl(int signal_name);
 
 extern void _xtrace_thread_exit(void);
 
+// (juicebox) applehost's: the ending thread's port name given back (bsdthread_terminate's `port`)
+void (*__darling_thread_ports_hook)(int port) = 0;
+
 long sys_bsdthread_terminate(void* stackaddr, unsigned long freesize, int port,
 		int join_sem)
 {
@@ -43,6 +46,9 @@ long sys_bsdthread_terminate(void* stackaddr, unsigned long freesize, int port,
 	// we can also unguard the RPC FD for this thread now
 	guard_table_remove(mach_driver_get_fd());
 
+	// (juicebox) the thread's port name goes, as XNU's bsdthread_terminate gives it back
+	if (__darling_thread_ports_hook)
+		__darling_thread_ports_hook(port);
 	return __darling_thread_terminate(stackaddr, freesize, pthread_obj_size);
 #else
 	return bsdthread_terminate_trap((uintptr_t) stackaddr, freesize,

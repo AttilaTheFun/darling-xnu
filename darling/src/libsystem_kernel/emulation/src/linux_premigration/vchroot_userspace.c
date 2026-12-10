@@ -107,6 +107,10 @@ struct context
 };
 
 static int vchroot_run(const char* path, struct context* ctxt);
+#ifdef __aarch64__
+static bool walk_whole(const char* input, struct context* ctxt);
+static const char* walk_ahead(const char* input, struct context* ctxt);
+#endif
 
 #ifndef TEST
 VISIBLE
@@ -434,6 +438,15 @@ int vchroot_expand(struct vchroot_expand_args* args)
 		ctxt.follow = false;
 	}
 
+	if (strncmp(input_path, "/.resolve/", 10) == 0)
+	{
+		const char* rest = input_path + 10;
+		while (*rest >= '0' && *rest <= '9')
+			rest++;
+		if (rest > input_path + 10 && *rest == '/')
+			input_path = rest;
+	}
+
 	if (*input_path == '\0')
 		return -LINUX_ENOENT;
 
@@ -488,10 +501,363 @@ int vchroot_expand(struct vchroot_expand_args* args)
 	return rv;
 }
 
+#ifdef __aarch64__
+static bool walk_whole(const char* input, struct context* ctxt)
+{
+	char whole[4096];
+	const bool absolute = *input == '/';
+	const char* from = absolute ? ctxt->current_root : ctxt->current_path;
+	int base = absolute ? ctxt->current_root_len : ctxt->current_path_len;
+	while (*input == '/')
+		input++;
+	int length = 0;
+	for (const char* part = input; *part; )
+	{
+		const char* end = part;
+		while (*end && *end != '/')
+			end++;
+		const int n = end - part;
+		if (n == 0 || (n == 1 && part[0] == '.') || (n == 2 && part[0] == '.' && part[1] == '.'))
+			return false;
+		length = end - input;
+		if (!*end)
+			break;
+		part = end + 1;
+		if (!*part)
+			return false; // (a slash at the end)
+	}
+	if (length == 0 || base + length + 2 > (int) sizeof(whole))
+		return false;
+	memcpy(whole, from, base);
+	whole[base] = '/';
+	memcpy(whole + base + 1, input, length + 1);
+	// (the way out, <prefix>/Volumes/SystemRoot/<path>, is Linux's own <path>, as the walk has it: by its name alone.
+	// Where every process's own libraries are, .../usr/local/libexec/darling/usr/lib/system: ten looks a library.)
+	const char* new_root = ctxt->current_root;
+	if (ctxt->current_root_len > 0 && strncasecmp_l(whole + ctxt->current_root_len, EXIT_PATH, sizeof(EXIT_PATH) - 1, LC_C_LOCALE) == 0)
+	{
+		const char* next = whole + ctxt->current_root_len + sizeof(EXIT_PATH) - 1;
+		if (*next == 0)
+			return false;
+		if (*next == '/')
+		{
+			length = strlen(next + 1);
+			if (length == 0)
+				return false;
+			memmove(whole + 1, next + 1, length + 1);
+			whole[0] = '/';
+			base = 0;
+			new_root = "";
+		}
+	}
+	// (O_PATH: nothing is opened for reading, no device or FIFO is touched; with O_NOFOLLOW a link as the last part
+	// is itself the answer, which is what a walk that does not follow gives)
+	struct { unsigned long long flags, mode, resolve; } how = { 010000000 /* O_PATH */ | 02000000 /* O_CLOEXEC */
+		| (ctxt->follow ? 0 : 0100000 /* O_NOFOLLOW, arm64's */), 0, 0x04 /* RESOLVE_NO_SYMLINKS */ };
+	int fd = LINUX_SYSCALL(437 /* openat2 */, LINUX_AT_FDCWD, whole, &how, sizeof(how));
+	if (fd < 0)
+		return false;
+	LINUX_SYSCALL(__NR_close, fd);
+	memcpy(ctxt->current_path, whole, base + length + 2);
+	ctxt->current_path_len = base + 1 + length;
+	if (new_root != ctxt->current_root)
+	{
+		ctxt->current_root = new_root;
+		ctxt->current_root_len = 0;
+	}
+	return true;
+}
+
+// For a path that is not all there as written: the longest start of it that is becomes the walk's place, and what
+// is left of the path is the answer (the path itself when no start of it is).
+static const char* walk_ahead(const char* input, struct context* ctxt)
+{
+	char part[4096];
+	int ends[64], count = 0;
+	const char* at = input;
+	while (*at == '/')
+		at++;
+	while (*at)
+	{
+		while (*at && *at != '/')
+			at++;
+		if (count == 64 || at - input >= (int) sizeof(part))
+			return input;
+		ends[count++] = at - input;
+		while (*at == '/')
+			at++;
+	}
+	if (count < 2 || (input[0] == '.' && (input[1] == '/' || (input[1] == '.' && input[2] == '/'))))
+		return input; // (nothing to halve, or a start that is the walk's own)
+	const char* const root = ctxt->current_root;
+	// (what the walk has so far is only there for a path that goes on from it)
+	const bool relative = *input != '/';
+	const int root_len = ctxt->current_root_len, path_len = relative ? ctxt->current_path_len : 0;
+	const bool follow = ctxt->follow;
+	ctxt->follow = true; // (a link as a directory on the way is the walk's to resolve)
+	// (the starts that end at ends[low] and before are there, those from ends[high] on are not; the whole path, which
+	// has been asked about, is not. The directory of the last part first: a file that is missing, or is a link.)
+	int low = -1, high = count - 1, taken = -1;
+	for (int middle = high - 1; low < high - 1; middle = (low + high + 1) / 2)
+	{
+		ctxt->current_root = root;
+		ctxt->current_root_len = root_len;
+		if (relative)
+		{
+			ctxt->current_path_len = path_len;
+			ctxt->current_path[path_len] = 0;
+		}
+		memcpy(part, input, ends[middle]);
+		part[ends[middle]] = 0;
+		if (walk_whole(part, ctxt))
+			low = taken = middle;
+		else
+		{
+			high = middle;
+			taken = -1;
+		}
+	}
+	if (low >= 0 && taken != low)
+	{
+		ctxt->current_root = root;
+		ctxt->current_root_len = root_len;
+		if (relative)
+		{
+			ctxt->current_path_len = path_len;
+			ctxt->current_path[path_len] = 0;
+		}
+		memcpy(part, input, ends[low]);
+		part[ends[low]] = 0;
+		if (!walk_whole(part, ctxt))
+			low = -1; // (gone in between)
+	}
+	ctxt->follow = follow;
+	if (low < 0)
+	{
+		ctxt->current_root = root;
+		ctxt->current_root_len = root_len;
+		if (relative)
+		{
+			ctxt->current_path_len = path_len;
+			ctxt->current_path[path_len] = 0;
+		}
+		return input;
+	}
+	at = input + ends[low];
+	while (*at == '/')
+		at++;
+	return at;
+}
+#endif
+
+#ifdef __aarch64__
+struct names_dir
+{
+	unsigned long long dev, ino, mtime, mtime_nsec; // (ino 0: nothing kept)
+	unsigned int count;
+	unsigned int hashes[1024];
+	char path[224]; // (the directory's own path, as it was listed; empty: too long to keep)
+};
+static struct names_dir names_dirs[24];
+static int names_lock, names_next;
+
+// Is a device the one the root is on? (Its times are then this system's clock's.)
+static bool names_own_device(unsigned long long dev)
+{
+	static unsigned long long own;
+	static int known; // 1: yes, -1: it could not be asked
+	if (!known)
+	{
+		stat_t st;
+		if (prefix_path_len > 0 && LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, prefix_path, &st, 0) == 0)
+		{
+			own = st.st_dev;
+			known = 1;
+		}
+		else
+			known = -1;
+	}
+	return known == 1 && dev == own;
+}
+
+static unsigned int names_hash(const char* name, bool* ascii)
+{
+	unsigned int hash = 2166136261u;
+	for (const unsigned char* at = (const unsigned char*) name; *at; at++)
+	{
+		unsigned char c = *at;
+		if (c >= 0x80)
+			*ascii = false;
+		if (c >= 'A' && c <= 'Z')
+			c += 'a' - 'A';
+		hash = (hash ^ c) * 16777619u;
+	}
+	return hash;
+}
+
+// The name a directory has for `name` (the same to a file system that does not tell cases apart), into `stored`:
+// 1 found, 0 not there, -1 not answered here (the caller lists the directory itself, as it always did).
+static int names_find(const char* dir, const char* name, char* stored, int stored_size)
+{
+	bool ascii = true;
+	const unsigned int wanted = names_hash(name, &ascii);
+	if (!ascii)
+		return -1;
+	const char* inside = (prefix_path_len > 0 && strncmp(dir, prefix_path, prefix_path_len) == 0) ? dir + prefix_path_len : dir;
+	if (strncmp(inside, "/proc", 5) == 0 || strncmp(inside, "/sys", 4) == 0 || strncmp(inside, "/dev", 4) == 0)
+		return -1;
+	stat_t st;
+	if (LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, dir, &st, 0) != 0 || st.st_ino == 0)
+		return -1;
+	if (__atomic_exchange_n(&names_lock, 1, __ATOMIC_ACQUIRE))
+		return -1; // (another thread is at it)
+	for (int i = 0; i < 24; i++)
+	{
+		struct names_dir* d = &names_dirs[i];
+		if (d->ino != st.st_ino || d->dev != st.st_dev || d->mtime != st.st_mtime || d->mtime_nsec != st.st_mtime_nsec)
+			continue;
+		int answer = 0;
+		for (unsigned int j = 0; j < d->count; j++)
+			if (d->hashes[j] == wanted)
+			{
+				answer = -1; // (a name like it is there: which one, the listing says)
+				break;
+			}
+		__atomic_store_n(&names_lock, 0, __ATOMIC_RELEASE);
+		return answer;
+	}
+	struct { long tv_sec, tv_nsec; } now = { 0, 0 };
+	LINUX_SYSCALL(113 /* clock_gettime */, 0 /* CLOCK_REALTIME */, &now);
+	// (unchanged for more than a second when it is listed, and on the root's own file system: see names_own_device)
+	bool keep = (unsigned long long) now.tv_sec > st.st_mtime + 1 && names_own_device(st.st_dev);
+	int fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, dir, LINUX_O_RDONLY | 02000000 /* O_CLOEXEC */);
+	if (fd < 0)
+	{
+		__atomic_store_n(&names_lock, 0, __ATOMIC_RELEASE);
+		return -1;
+	}
+	struct names_dir* d = &names_dirs[names_next];
+	names_next = (names_next + 1) % 24;
+	d->ino = 0;
+	d->count = 0;
+	d->path[0] = 0;
+	int found = 0;
+	char entries[8192];
+	long length;
+	while ((length = LINUX_SYSCALL(__NR_getdents64, fd, entries, sizeof(entries))) > 0)
+		for (long at = 0; at < length; )
+		{
+			struct linux_dirent64* entry = (struct linux_dirent64*) &entries[at];
+			bool plain = true;
+			const unsigned int hash = names_hash(entry->d_name, &plain);
+			// (a name with other than ASCII in it can be the same as an ASCII one, the Kelvin sign as K: such a
+			// directory is listed every time)
+			if (!plain || d->count == 1024)
+				keep = false;
+			else
+				d->hashes[d->count++] = hash;
+			if (!found && (!plain || hash == wanted) && darling_names_equivalent(entry->d_name, name))
+			{
+				if ((int) strlen(entry->d_name) < stored_size)
+				{
+					strcpy(stored, entry->d_name);
+					found = 1;
+				}
+				else
+					found = -2;
+			}
+			at += entry->d_reclen;
+		}
+	LINUX_SYSCALL(__NR_close, fd);
+	if (keep && length == 0)
+	{
+		d->dev = st.st_dev;
+		d->mtime = st.st_mtime;
+		d->mtime_nsec = st.st_mtime_nsec;
+		d->ino = st.st_ino;
+		if (strlen(dir) < sizeof(d->path))
+			strcpy(d->path, dir);
+	}
+	__atomic_store_n(&names_lock, 0, __ATOMIC_RELEASE);
+	return found == -2 ? 0 : found;
+}
+
+// Is the last name of an absolute path, plainly written, known not to be in its directory? Then the walk's answer
+// is the path as written, with its last part unknown, as the walk itself would leave it.
+static bool names_absent(const char* input, struct context* ctxt)
+{
+	if (*input != '/' || ctxt->symlink_depth != 0)
+		return false;
+	int length = 0, slash = -1;
+	for (; input[length]; length++)
+		if (input[length] == '/')
+		{
+			const char* next = input + length + 1;
+			if (*next == '/' || *next == 0 || (next[0] == '.' && (next[1] == '/' || next[1] == 0
+				|| (next[1] == '.' && (next[2] == '/' || next[2] == 0)))))
+				return false;
+			slash = length;
+		}
+	if (slash <= 0 || length > 1000 || strncasecmp_l(input, EXIT_PATH, sizeof(EXIT_PATH) - 1, LC_C_LOCALE) == 0)
+		return false;
+	char dir[224];
+	const int root = ctxt->current_root_len;
+	if (root + slash >= (int) sizeof(dir))
+		return false;
+	memcpy(dir, ctxt->current_root, root);
+	memcpy(dir + root, input, slash);
+	dir[root + slash] = 0;
+	bool ascii = true;
+	const unsigned int wanted = names_hash(input + slash + 1, &ascii);
+	if (!ascii || __atomic_exchange_n(&names_lock, 1, __ATOMIC_ACQUIRE))
+		return false;
+	bool absent = false;
+	for (int i = 0; i < 24; i++)
+	{
+		const struct names_dir* d = &names_dirs[i];
+		if (d->ino == 0 || strcmp(d->path, dir) != 0)
+			continue;
+		stat_t st;
+		if (LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, dir, &st, 0) == 0 && st.st_ino == d->ino && st.st_dev == d->dev
+			&& st.st_mtime == d->mtime && st.st_mtime_nsec == d->mtime_nsec)
+		{
+			absent = true;
+			for (unsigned int j = 0; j < d->count; j++)
+				if (d->hashes[j] == wanted)
+				{
+					absent = false;
+					break;
+				}
+		}
+		break;
+	}
+	__atomic_store_n(&names_lock, 0, __ATOMIC_RELEASE);
+	if (!absent)
+		return false;
+	memcpy(ctxt->current_path, dir, root + slash);
+	strcpy(ctxt->current_path + root + slash, input + slash);
+	ctxt->current_path_len = root + length;
+	ctxt->unknown_component = true;
+	return true;
+}
+#endif
+
 static int vchroot_run(const char* input_path, struct context* ctxt)
 {
 	if (ctxt->symlink_depth > MAX_SYMLINK_DEPTH)
 		return -LINUX_ELOOP;
+
+#ifdef __aarch64__
+	bool walk_again = false;
+	if (!ctxt->unknown_component)
+	{
+		if (names_absent(input_path, ctxt))
+			return 0;
+		if (walk_whole(input_path, ctxt))
+			return 0;
+		input_path = walk_ahead(input_path, ctxt);
+	}
+#endif
 
 	if (*input_path == '/')
 	{
@@ -508,6 +874,9 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 		if ((len == 1 && input_path[0] == '.') || len == 0) // . or nothing (//)
 		{
 			// nothing to do
+#ifdef __aarch64__
+			walk_again = len == 1;
+#endif
 		}
 		else
 		{
@@ -517,6 +886,9 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 
 			if (len == 2 && input_path[0] == '.' && input_path[1] == '.') // ..
 			{
+#ifdef __aarch64__
+				walk_again = true;
+#endif
 				// Returning back into the vchrooted area
 				if (ctxt->current_path_len <= 1)
 				{
@@ -594,6 +966,23 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 
 						// Examine the directory above
 						ctxt->current_path[prevlen-1] = '\0';
+#ifdef __aarch64__
+						char names_stored[256];
+						int names_found = names_find((prevlen > 1) ? ctxt->current_path : "/", ctxt->current_path + prevlen, names_stored, sizeof(names_stored));
+						if (names_found >= 0)
+						{
+							const int stored_len = names_found ? strlen(names_stored) : 0;
+							ctxt->current_path[prevlen-1] = '/';
+							if (names_found && prevlen + stored_len + 2 <= sizeof(ctxt->current_path))
+							{
+								strcpy(ctxt->current_path + prevlen, names_stored);
+								ctxt->current_path_len = prevlen + stored_len;
+							}
+							else
+								ctxt->unknown_component = true;
+							goto names_done;
+						}
+#endif
 						
 						#if defined(__NR_open)
 							int dfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, (prevlen > 1) ? ctxt->current_path : "/", LINUX_O_RDONLY, 0);
@@ -638,6 +1027,9 @@ done_getdents:
 						// Restore the / we removed a few lines above
 						ctxt->current_path[prevlen-1] = '/';
 						LINUX_SYSCALL(__NR_close, dfd);
+#ifdef __aarch64__
+names_done: ;
+#endif
 					}
 					else if (status == 0 && (st.st_mode & LINUX_S_IFMT) == LINUX_S_IFLNK)
 					{
@@ -708,6 +1100,9 @@ done_getdents:
 							}
 
 							rv = vchroot_run(link, ctxt);
+#ifdef __aarch64__
+							walk_again = true;
+#endif
 
 							ctxt->symlink_depth--;
 							ctxt->follow = orig_follow;
@@ -738,6 +1133,15 @@ ignore_symlink:
 		input_path = end;
 		while (*input_path == '/')
 			input_path++;
+#ifdef __aarch64__
+		if (walk_again && *input_path && !ctxt->unknown_component)
+		{
+			walk_again = false;
+			if (walk_whole(input_path, ctxt))
+				return 0;
+			input_path = walk_ahead(input_path, ctxt);
+		}
+#endif
 	}
 
 	return 0;

@@ -335,6 +335,9 @@ static int got_addr(const struct linux_nlmsghdr* msg, void* context)
 	} else if (a.have_broadcast) {
 		out.ifam.ifam_addrs |= RTA_BRD;
 		p += put_sockaddr(p, af, a.broadcast, 0);
+	} else if (af == AF_INET) {
+		out.ifam.ifam_addrs |= RTA_BRD; // the loopback's destination: itself
+		p += put_sockaddr(p, af, own, 0);
 	}
 	out.ifam.ifam_msglen = p - out.bytes;
 	out.ifam.ifam_version = RTM_VERSION;

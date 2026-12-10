@@ -8,6 +8,8 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getegid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 extern int strncmp(const char* s1, const char* s2, __SIZE_TYPE__ n); // x86Sim
@@ -19,6 +21,8 @@ extern int strncmp(const char* s1, const char* s2, __SIZE_TYPE__ n); // x86Sim
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
 
 #include <darlingserver/rpc.h>
+extern int __darling_own_task_is_64_bit(int pid, bool* is_64_bit);
+extern int __darling_own_executable_path(int pid, char* buffer, uint64_t size, uint64_t* length);
 
 #ifndef isdigit
 #	define isdigit(c) (c >= '0' && c <= '9')
@@ -52,6 +56,7 @@ extern char *strrchr(const char *s, int c);
 // Like on macOS, the kernel (kernel_task, pid 0) is among the processes the kern.proc sysctls list.
 // It is owned by root and is its own parent and process group. The server that stands for it
 // is not a process of the guest, so there is nothing in /proc to read it from.
+static bool proc_is_zombie(const char* name);
 static bool kernel_proc_matches(int what, int flag)
 {
 	switch (what)
@@ -97,6 +102,22 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
 
 	if (buflen == NULL)
 		return -EFAULT;
+
+	// (one process, by its pid: XNU answers with none, and no error, when there is no such process)
+	if (what == KERN_PROC_PID && flag > 0)
+	{
+		char name[16];
+		__simple_sprintf(name, "%d", flag);
+		struct kinfo_proc_chain* one = load_proc(name, what, flag);
+		unsigned long need = one ? sizeof(struct kinfo_proc) : 0;
+		if (out == NULL || *buflen < need)
+			ret = out ? -ENOMEM : 0;
+		else if (one)
+			memcpy(out, &one->kinfo, sizeof(struct kinfo_proc));
+		*buflen = need;
+		free_chain(one);
+		return ret;
+	}
 
 	if (kernel_proc_matches(what, flag))
 	{
@@ -162,7 +183,8 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
 
 			int pid = __simple_atoi(dent->d_name, NULL);
 			bool is_64_bit;
-			if (dserver_rpc_task_is_64_bit(pid, &is_64_bit) < 0)
+			// (load_proc asks the same itself: here only when the processes are merely counted)
+			if (what == KERN_PROC_ALL && *buflen == 0 && __darling_own_task_is_64_bit(pid, &is_64_bit) < 0 && !proc_is_zombie(dent->d_name))
 			{
 				pos += dent->d_reclen;
 				continue;
@@ -239,7 +261,7 @@ bool darling_process_name(int pid, char* out, unsigned long size)
 	if (size == 0)
 		return false;
 	// The Mach-O executable darlingserver recorded for the process (inherited by forked children)...
-	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) == 0) {
+	if (__darling_own_executable_path(pid, path, sizeof(path), &fullLength) == 0) {
 		path[sizeof(path) - 1] = '\0';
 		base = path_basename(path);
 	}
@@ -373,6 +395,15 @@ void skip_stat_elems(char** buf, int count)
 
 bool proc_start_time(uint64_t starttime, uint64_t* sec, uint64_t* usec)
 {
+	// (the boot time does not change: read once; two threads reading at once store the same value)
+	static uint64_t boot_time;
+	if (boot_time != 0)
+	{
+		long ticks = native_sysconf(_SC_CLK_TCK);
+		*sec = boot_time + starttime / ticks;
+		*usec = (starttime % ticks) * 1000000 / ticks;
+		return true;
+	}
 	struct rdline_buffer rbuf;
 	int statfd = sys_open_nocancel("/proc/stat", BSD_O_RDONLY, 0);
 
@@ -400,10 +431,23 @@ bool proc_start_time(uint64_t starttime, uint64_t* sec, uint64_t* usec)
 	if (line == NULL)
 		return false;
 
+	boot_time = btime;
 	long ticks_per_sec = native_sysconf(_SC_CLK_TCK);
 	*sec = btime + starttime / ticks_per_sec;
 	*usec = (starttime % ticks_per_sec) * 1000000 / ticks_per_sec;
 	return true;
+}
+
+static bool proc_is_zombie(const char* name)
+{
+	char path[56];
+	char stat[1024];
+	__simple_sprintf(path, "/proc/%s/stat", name);
+	if (!read_string(path, stat, sizeof(stat)))
+		return false;
+	// (pid, the name in parentheses, which may hold parentheses and spaces of its own, then the state)
+	const char* end = strrchr(stat, ')');
+	return end != NULL && end[1] == ' ' && end[2] == 'Z';
 }
 
 static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
@@ -423,8 +467,10 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
 	kinfo->kinfo.kp_proc.p_pid = __simple_atoi(name, NULL);
 
 	bool is_64_bit;
-	if (dserver_rpc_task_is_64_bit(kinfo->kinfo.kp_proc.p_pid, &is_64_bit) < 0) {
-		goto retnull;
+	if (__darling_own_task_is_64_bit(kinfo->kinfo.kp_proc.p_pid, &is_64_bit) < 0) {
+		if (!proc_is_zombie(name))
+			goto retnull;
+		is_64_bit = true;
 	}
 	if (is_64_bit)
 		kinfo->kinfo.kp_proc.p_flag |= P_LP64;
@@ -508,8 +554,8 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
 	// In the container, everything is owned by us
 	if (uid == -1 || gid == -1)
 	{
-		uid = sys_getuid();
-		gid = sys_getgid();
+		uid = sys_geteuid();
+		gid = sys_getegid();
 	}
 
 	kinfo->kinfo.kp_eproc.e_pcred.p_ruid = uid;
@@ -574,7 +620,7 @@ static void free_chain(struct kinfo_proc_chain* chain)
 int _sysctl_procargs(int pid, char* buf, unsigned long* buflen)
 {
 	bool is_64_bit;
-	if (dserver_rpc_task_is_64_bit(pid, &is_64_bit) < 0)
+	if (__darling_own_task_is_64_bit(pid, &is_64_bit) < 0)
 		return -ESRCH;
 
 	char path[56];

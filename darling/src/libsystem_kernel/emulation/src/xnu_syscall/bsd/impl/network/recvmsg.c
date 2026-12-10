@@ -52,7 +52,7 @@ static long sys_recvmsg_common(int socket, struct bsd_msghdr* msg, int flags, bo
 	else if (msg->msg_control != NULL && msg->msg_controllen > 0)
 	{
 		// __simple_printf("controllen=%d\n", msg->msg_controllen);
-		lmsg.msg_controllen = LINUX_CMSG_ALIGN(msg->msg_controllen + LINUX_BSD_CMSGHDR_SIZE_DIFFERENCE); // FIXME: there could be multiple control messages in a message
+		lmsg.msg_controllen = LINUX_CMSG_ALIGN(2 * (size_t) msg->msg_controllen + 64); // (room for what Linux has to say)
 		lchdr = (struct linux_cmsghdr*) malloc(lmsg.msg_controllen);
 		if (lchdr == NULL)
 		{
@@ -141,6 +141,10 @@ static long sys_recvmsg_common(int socket, struct bsd_msghdr* msg, int flags, bo
 					}
 
 					// __simple_printf("Linux msg at %d -> BSD at %d\n", lpos, bpos);
+					if (lnext->cmsg_len < sizeof(struct linux_cmsghdr))
+						break;
+					if (bpos + BSD_CMSG_LEN(lnext->cmsg_len - sizeof(struct linux_cmsghdr)) > bcap)
+						break; // (the caller's buffer is full: a Mac says nothing of it either, MSG_CTRUNC neither)
 
 					bnext->cmsg_len = lnext->cmsg_len - LINUX_BSD_CMSGHDR_SIZE_DIFFERENCE;
 					bnext->cmsg_level = socket_level_linux_to_bsd(lnext->cmsg_level);
@@ -155,8 +159,7 @@ static long sys_recvmsg_common(int socket, struct bsd_msghdr* msg, int flags, bo
 					lpos += ALIGN(lnext->cmsg_len, sizeof(unsigned long));
 					bpos += ALIGN(bnext->cmsg_len, 4);
 				}
-				if (recvif || recvdst)
-					msg->msg_controllen = bpos; // the messages as written (the size arithmetic above assumes 1:1)
+				msg->msg_controllen = bpos > bcap ? bcap : bpos; // the messages as written (the size arithmetic above assumes 1:1)
 			}
 			else
 			{

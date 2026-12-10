@@ -10,5 +10,5 @@
 
 long sys_seteuid(int euid)
 {
-	return __setuidgid(euid, -1);
+	return __seteuid_keeping_real(euid);
 }

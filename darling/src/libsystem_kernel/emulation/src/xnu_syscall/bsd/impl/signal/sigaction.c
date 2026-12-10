@@ -18,6 +18,14 @@ extern void sig_restorer(void);
 extern void* memcpy(void* dest, const void* src, __SIZE_TYPE__ len);
 extern void* memset(void* dest, int v, __SIZE_TYPE__ len);
 
+
+// applehost (dyld): the thread register (TPIDR_EL0) holds the Darwin TSD base while Apple's own code runs and Linux's
+// thread pointer while this emulation does. A signal can arrive in either: a handler of the emulation switches to
+// Linux's on entry (the hook answers what to put back on exit), and to Darwin's around the program's own handler.
+extern void* (*__darling_signal_enter_hook)(int, void*, void*);
+extern void (*__darling_signal_exit_hook)(void*);
+extern void* (*__darling_app_handler_enter_hook)(void);
+extern void (*__darling_app_handler_exit_hook)(void*);
 static void handler_linux_to_bsd_wrapper(int linux_signum, struct linux_siginfo* info, void* ctxt);
 
 // Libc uses only one trampoline
@@ -196,7 +204,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 }
 #endif
 
-static void handler_linux_to_bsd_wrapper(int linux_signum, struct linux_siginfo* info, void* ctxt) {
+static void handler_linux_to_bsd_wrapper_inner(int linux_signum, struct linux_siginfo* info, void* ctxt) {
 	if (ctxt != NULL)
 		sigexc_unpark_abandoned_altstack((struct linux_ucontext*) ctxt);
 	sigexc_interrupt_enter();
@@ -235,4 +243,12 @@ static int sigflags_bsd_to_linux(int flags)
 		linux_flags |= LINUX_SA_RESTART;
 
 	return linux_flags;
+}
+
+static void handler_linux_to_bsd_wrapper(int signum, struct linux_siginfo* info, void* ctxt)
+{
+	void* token = __darling_signal_enter_hook ? __darling_signal_enter_hook(signum, info, (void*) ctxt) : 0;
+	handler_linux_to_bsd_wrapper_inner(signum, info, ctxt);
+	if (__darling_signal_exit_hook)
+		__darling_signal_exit_hook(token);
 }

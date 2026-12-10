@@ -40,6 +40,14 @@ extern int getpid(void);
 extern _libkernel_functions_t _libkernel_functions;
 
 void darling_sigexc_uninstall(void);
+
+// applehost (dyld): the thread register (TPIDR_EL0) holds the Darwin TSD base while Apple's own code runs and Linux's
+// thread pointer while this emulation does. A signal can arrive in either: a handler of the emulation switches to
+// Linux's on entry (the hook answers what to put back on exit), and to Darwin's around the program's own handler.
+extern void* (*__darling_signal_enter_hook)(int, void*, void*);
+extern void (*__darling_signal_exit_hook)(void*);
+extern void* (*__darling_app_handler_enter_hook)(void);
+extern void (*__darling_app_handler_exit_hook)(void*);
 void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext* ctxt);
 
 #define SIGEXC_STACK_SIZE (48ULL * 1024ULL)
@@ -457,7 +465,7 @@ void sigexc_setup(void)
 	}
 	if (started_suspended) {
 		kern_printf("sigexc: start_suspended -> suspending (ret to %p)\n", __builtin_return_address(0));
-		task_suspend(mach_task_self());
+		LINUX_SYSCALL(__NR_kill, LINUX_SYSCALL(__NR_getpid), 19 /* SIGSTOP */); // started suspended: a stopped process
 		kern_printf("sigexc: start_suspended -> wokenup (ret to %p)\n", __builtin_return_address(0));
 	} else {
 		int32_t tracer;
@@ -487,7 +495,7 @@ static void cancel_interrupted_syscall(struct linux_ucontext* ctxt)
 #endif
 }
 
-void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+static void sigrt_handler_inner(int signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
 {
 	// a suspension must wait until this thread has woken the waiter of a message it just queued
 	if (signum == SIGNAL_SIGEXC_SUSPEND && mach_sq_defer_signal(signum, info))
@@ -890,7 +898,7 @@ int __darling_sigexc_add_tap(void (*tap)(int bsd_signum))
 	return -1;
 }
 
-void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+static void sigexc_handler_inner(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
 {
 #if defined(__aarch64__) || defined(__arm64__)
 	// Consume the emulated register read before RPC and Mach exception delivery.
@@ -1538,4 +1546,20 @@ void sigexc_thread_exit(void)
 	char* mapping = (char*) state->darling.ss_sp - SIGEXC_STATE_SIZE - SIGEXC_THREAD_GUARD;
 	_pthread_setspecific_direct(__PTK_DARLING_SIGEXC_SIGNAL, (void*) (uintptr_t) guard_signal());
 	sys_munmap(mapping, SIGEXC_THREAD_GUARD + SIGEXC_STATE_SIZE + size);
+}
+
+void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+{
+	void* token = __darling_signal_enter_hook ? __darling_signal_enter_hook(signum, info, (void*) ctxt) : 0;
+	sigrt_handler_inner(signum, info, ctxt);
+	if (__darling_signal_exit_hook)
+		__darling_signal_exit_hook(token);
+}
+
+void sigexc_handler(int signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+{
+	void* token = __darling_signal_enter_hook ? __darling_signal_enter_hook(signum, info, (void*) ctxt) : 0;
+	sigexc_handler_inner(signum, info, ctxt);
+	if (__darling_signal_exit_hook)
+		__darling_signal_exit_hook(token);
 }

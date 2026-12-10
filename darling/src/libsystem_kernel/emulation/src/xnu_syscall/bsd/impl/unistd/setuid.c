@@ -10,5 +10,5 @@
 
 long sys_setuid(int uid)
 {
-	return __setuidgid(uid, -1);
+	return __setuid_real_too(uid);
 }

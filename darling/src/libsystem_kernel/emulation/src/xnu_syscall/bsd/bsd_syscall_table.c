@@ -579,3 +579,68 @@ void* __bsd_syscall_table[BSD_SYSCALL_TABLE_SIZE] = {
 	[553] = sys_mkfifoat,
 	[554] = sys_mknodat,
 };
+
+// applehost (dyld) dispatches Apple's own system calls through the table
+unsigned long __applehost_bsd_syscall_count(void)
+{
+	return sizeof(__bsd_syscall_table) / sizeof(__bsd_syscall_table[0]);
+}
+
+#ifndef VARIANT_DYLD
+// applehost (applehost.c) serves a program of Apple's macOS through these
+#include <stdbool.h>
+#include <darling/emulation/xnu_syscall/mach/mach_syscall_table.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
+extern void* (*__darling_signal_enter_hook)(int, void*, void*);
+extern void (*__darling_signal_exit_hook)(void*);
+extern void* (*__darling_app_handler_enter_hook)(void);
+extern void (*__darling_app_handler_exit_hook)(void*);
+extern bool darling_apple_userland;
+extern void (*__darling_thread_adopt_hook)(void*, int);
+extern void sigexc_thread_exit(void);
+extern int dserver_rpc_set_dyld_info(unsigned long long, unsigned long long);
+extern int dserver_rpc_started_suspended(_Bool*);
+extern int dserver_rpc_get_tracer(int*);
+extern void (*__darling_thread_ports_hook)(int);
+
+struct darling_applehost_interface
+{
+	void** bsd_table;
+	unsigned long bsd_count;
+	void** mach_table;
+	unsigned long mach_count;
+	void** thread_entry;
+	void** wqthread_entry;
+	void* (**signal_enter)(int, void*, void*);
+	void (**signal_exit)(void*);
+	void* (**app_handler_enter)(void);
+	void (**app_handler_exit)(void*);
+	bool* apple_userland;
+	void (**thread_adopt)(void*, int);
+	void (*thread_exit)(void);
+	int (*set_dyld_info)(unsigned long long, unsigned long long);
+	int (*started_suspended)(_Bool*);
+	int (*get_tracer)(int*);
+	void (**thread_ports)(int);
+};
+
+__attribute__((visibility("default")))
+const struct darling_applehost_interface* __darling_applehost_interface(void)
+{
+	static const struct darling_applehost_interface interface = {
+		__bsd_syscall_table, sizeof(__bsd_syscall_table) / sizeof(__bsd_syscall_table[0]),
+		__mach_syscall_table, sizeof(__mach_syscall_table) / sizeof(__mach_syscall_table[0]),
+		(void**) &pthread_entry_point, (void**) &wqueue_entry_point,
+		&__darling_signal_enter_hook, &__darling_signal_exit_hook,
+		&__darling_app_handler_enter_hook, &__darling_app_handler_exit_hook,
+		&darling_apple_userland,
+		&__darling_thread_adopt_hook,
+		&sigexc_thread_exit,
+		&dserver_rpc_set_dyld_info,
+		&dserver_rpc_started_suspended,
+		&dserver_rpc_get_tracer,
+		&__darling_thread_ports_hook,
+	};
+	return &interface;
+}
+#endif

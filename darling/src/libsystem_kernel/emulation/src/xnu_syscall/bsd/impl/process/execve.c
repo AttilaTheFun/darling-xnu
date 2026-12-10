@@ -27,6 +27,8 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
 
 #include <darlingserver/rpc.h>
+#include <darling/emulation/conversion/stat/common.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
 
 
 #undef memcpy
@@ -404,12 +406,46 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			LINUX_SYSCALL(__NR_fcntl, lifetime_pipe, 2 /* F_SETFD */, 0);
 	}
 
+	// a set-user-ID or set-group-ID program (a Mach-O; a script's bits are ignored, as on a Mac) runs with its file's
+	// owner or group as the effective one: the server is told before the exec, and told back if it fails
+	int32_t setid_euid = -1, setid_egid = -1, setid_real_uid = -1, setid_real_gid = -1;
+	bool setid = false;
+	if (is_macho) {
+		struct linux_stat st;
+		struct linux_statfs64 sfs;
+		int32_t tracer = 0;
+		if (LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, vc.path, &st, 0) == 0 && (st.st_mode & 06000)
+			// (not for a traced process, nor from a nosuid mount)
+			&& !(LINUX_SYSCALL(__NR_statfs, vc.path, &sfs) == 0 && (sfs.f_flags & 0x0002 /* ST_NOSUID */))
+			&& dserver_rpc_get_tracer(&tracer) == 0 && tracer == 0) {
+			__getuidgid(&setid_euid, &setid_egid);
+			__getrealids(&setid_real_uid, &setid_real_gid);
+			int32_t new_uid = (st.st_mode & 04000) && (int32_t) st.st_uid != setid_euid ? (int32_t) st.st_uid : -1;
+			int32_t new_gid = (st.st_mode & 02000) && (int32_t) st.st_gid != setid_egid ? (int32_t) st.st_gid : -1;
+			if ((new_uid != -1 || new_gid != -1) && __setuidgid(new_uid, new_gid) == 0) {
+				setid = true;
+				// the caller's real IDs stay the real ones (the server keeps them through the exec)
+				int32_t real_uid = setid_real_uid != -1 ? setid_real_uid : setid_euid;
+				int32_t real_gid = setid_real_gid != -1 ? setid_real_gid : setid_egid;
+				int32_t euid = new_uid != -1 ? new_uid : setid_euid;
+				int32_t egid = new_gid != -1 ? new_gid : setid_egid;
+				__setrealids(real_uid != euid ? real_uid : -1, real_gid != egid ? real_gid : -1);
+			}
+		}
+	}
+
 	// let xtrace inject itself into the execve, if necessary
 	_xtrace_execve_inject(&envp);
 
 	ret = LINUX_SYSCALL(__NR_execve, path_to_exec, argvp, envp);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
+
+	// (a set-user-ID program's IDs go back)
+	if (setid) {
+		__setuidgid(setid_euid, setid_egid);
+		__setrealids(setid_real_uid, setid_real_gid);
+	}
 
 	// the execve failed; write to the write end of the pipe.
 	// ignore errors.

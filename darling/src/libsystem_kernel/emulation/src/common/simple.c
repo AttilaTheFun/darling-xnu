@@ -11,6 +11,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
 
 #include <darlingserver/rpc.h>
+extern int __darling_kprintf_on;
 
 extern char* memchr(char* buf, int c, __SIZE_TYPE__ n);
 
@@ -377,7 +378,7 @@ void __simple_printf(const char* format, ...)
 	__simple_vsnprintf(buffer, sizeof(buffer), format, vl);
 	va_end(vl);
 
-	LINUX_SYSCALL3(__NR_write, 1, buffer, __simple_strlen(buffer));
+	LINUX_SYSCALL3(__NR_write, 2, buffer, __simple_strlen(buffer));
 }
 
 __attribute__ ((visibility ("default")))
@@ -413,6 +414,8 @@ void __simple_vprintf(const char* format, va_list args)
 __attribute__ ((visibility ("default")))
 void __simple_vkprintf(const char* format, va_list args)
 {
+	if (!__darling_kprintf_on)
+		return;
 	char buffer[512];
 	__simple_vsnprintf(buffer, sizeof(buffer), format, args);
 	dserver_rpc_kprintf(buffer, __simple_strlen(buffer));
@@ -581,3 +584,54 @@ void __simple_abort(void) {
 	sys_kill(sys_getpid(), SIGABRT, 1);
 	__builtin_unreachable();
 };
+
+__attribute__ ((visibility ("default")))
+int __darling_kprintf_on = 0; // (the emulation's notes go to the server only when this is set)
+
+
+__attribute__ ((visibility ("default")))
+int __darling_self_known = 0; // (set by applehost once the process is what it will be)
+
+int __darling_own_task_is_64_bit(int pid, bool* is_64_bit)
+{
+	if (__darling_self_known && pid == (int) LINUX_SYSCALL0(__NR_getpid))
+	{
+		*is_64_bit = true;
+		return 0;
+	}
+	return dserver_rpc_task_is_64_bit(pid, is_64_bit);
+}
+
+int __darling_own_executable_path(int pid, char* buffer, uint64_t size, uint64_t* length)
+{
+	static char path[1024];
+	static unsigned long long path_length;
+	static int kept, lock;
+	if (!__darling_self_known || pid != (int) LINUX_SYSCALL0(__NR_getpid))
+		return dserver_rpc_get_executable_path(pid, buffer, size, length);
+	if (__atomic_load_n(&kept, __ATOMIC_ACQUIRE) && path_length < size)
+	{
+		for (unsigned long long i = 0; i <= path_length; i++)
+			buffer[i] = path[i];
+		if (length)
+			*length = path_length;
+		return 0;
+	}
+	uint64_t full = 0;
+	int result = dserver_rpc_get_executable_path(pid, buffer, size, &full);
+	if (length)
+		*length = full;
+	if (result == 0 && full < sizeof(path) && full < size && !__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE))
+	{
+		if (!kept)
+		{
+			for (unsigned long long i = 0; i < full; i++)
+				path[i] = buffer[i];
+			path[full] = 0;
+			path_length = full;
+			__atomic_store_n(&kept, 1, __ATOMIC_RELEASE);
+		}
+		__atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+	}
+	return result;
+}

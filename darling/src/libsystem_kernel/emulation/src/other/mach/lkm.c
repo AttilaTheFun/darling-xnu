@@ -47,10 +47,13 @@ extern void _xtrace_postfork_child(void);
 // workloops, the simulator host kernel version).
 bool darling_x86sim_arm64;
 
+// applehost: the program and its libSystem are Apple's macOS's own, served through system calls
+bool darling_apple_userland;
+
 // True when libSystem is not Darling's (e.g. an iOS simulator runtime's)
 bool darling_foreign_libsystem(void)
 {
-	return darling_x86sim_arm64 || (_libkernel_functions != NULL && !darling_libkernel_functions_present());
+	return darling_x86sim_arm64 || darling_apple_userland || (_libkernel_functions != NULL && !darling_libkernel_functions_present());
 }
 
 // For a foreign libSystem, find a hook that Darling's libSystem would have
@@ -230,6 +233,18 @@ size_t elfcalls_get_size(void) {
 VISIBLE
 uint64_t mach_absolute_time(void)
 {
+#if defined(__aarch64__)
+	// (the commpage's user timebase: the counter plus its offset is the time in Apple's ticks)
+	if (*(const volatile unsigned char*) 0xFFFFFC090ul == 1)
+	{
+		uint64_t counter;
+		// (two statements: in a Mach-O assembler ';' begins a comment, and "isb; mrs" was an isb alone, the counter
+		// never read, the clock a constant, and every timer of every daemon due at once)
+		__asm__ volatile("isb" : : : "memory");
+		__asm__ volatile("mrs %0, cntvct_el0" : "=r"(counter));
+		return (uint64_t) ((unsigned __int128) (counter + *(const volatile uint64_t*) 0xFFFFFC088ul) * 125 / 3);
+	}
+#endif
 	struct timespec ts;
 	uint64_t out;
 	

@@ -11,6 +11,8 @@
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darlingserver/rpc.h>
+extern int __darling_own_task_is_64_bit(int pid, bool* is_64_bit);
+extern int __darling_own_executable_path(int pid, char* buffer, uint64_t size, uint64_t* length);
 
 /*
  * x86Sim: csops / csops_audittoken backed by the target's code signature.
@@ -95,7 +97,7 @@ static long load_signature(int pid, uint8_t** sig, uint32_t* size, struct sim_en
 	memset(ents, 0, sizeof(*ents));
 	ents->fd = -1;
 
-	rv = dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength);
+	rv = __darling_own_executable_path(pid, path, sizeof(path), &fullLength);
 	if (rv != 0)
 		return rv < 0 ? -ESRCH : -rv;
 
@@ -363,7 +365,7 @@ static uint32_t status_for(int pid)
 		char path[1024];
 		uint64_t full = 0;
 		flags = CS_VALID | CS_SIGNED; // unsigned: what Darling always reported
-		if (lr >= 0 && dserver_rpc_get_executable_path(pid, path, sizeof(path), &full) == 0 && in_runtime_root(path))
+		if (lr >= 0 && __darling_own_executable_path(pid, path, sizeof(path), &full) == 0 && in_runtime_root(path))
 		{
 			flags |= CSF_KILL | CSF_DYLD_PLATFORM | CSF_PLATFORM_BINARY;
 			if (ents.fd >= 0)
@@ -381,7 +383,7 @@ static uint32_t status_for(int pid)
 	// x86Sim: simulator runtime binaries are ad-hoc signed without the platform field, yet run as
 	// platform binaries on a Mac (see the unsigned case above)
 	if ((cd != NULL && cdlen > 38 && cd[38] != 0) // CS_CodeDirectory.platform
-		|| (dserver_rpc_get_executable_path(pid, rpath, sizeof(rpath), &rfull) == 0 && in_runtime_root(rpath)))
+		|| (__darling_own_executable_path(pid, rpath, sizeof(rpath), &rfull) == 0 && in_runtime_root(rpath)))
 		// x86Sim: not CS_PLATFORM_PATH (a real simulator's SpringBoard has only "platform binary",
 		// launchctl procinfo): RunningBoard strips restricted entitlements (primitiveattribute, ...)
 		// unless (status & (PLATFORM_PATH|PLATFORM_BINARY|VALID)) == PLATFORM_BINARY|VALID, so

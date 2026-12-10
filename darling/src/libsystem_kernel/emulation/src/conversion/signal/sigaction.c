@@ -10,6 +10,14 @@
 extern void* memset(void* dest, int v, __SIZE_TYPE__ len);
 extern void* memcpy(void* dest, const void* src, __SIZE_TYPE__ len);
 
+
+// applehost (dyld): the thread register (TPIDR_EL0) holds the Darwin TSD base while Apple's own code runs and Linux's
+// thread pointer while this emulation does. A signal can arrive in either: a handler of the emulation switches to
+// Linux's on entry (the hook answers what to put back on exit), and to Darwin's around the program's own handler.
+void* (*__darling_signal_enter_hook)(int, void*, void*);
+void (*__darling_signal_exit_hook)(void*) = 0;
+void* (*__darling_app_handler_enter_hook)(void) = 0;
+void (*__darling_app_handler_exit_hook)(void*) = 0;
 void handler_linux_to_bsd(int linux_signum, struct linux_siginfo *info, void *ctxt);
 static void mcontext_bsd_to_linux(const struct bsd_mcontext *bm, struct linux_mcontext *lm);
 static void ucontext_linux_to_bsd(const struct linux_ucontext *lc, struct bsd_ucontext *bc, struct bsd_mcontext *bm);
@@ -80,7 +88,7 @@ static int sicode_linux_to_bsd(int linux_signum, int code)
 	return 0;
 }
 
-void handler_linux_to_bsd(int linux_signum, struct linux_siginfo* info, void* ctxt)
+static void handler_linux_to_bsd_inner(int linux_signum, struct linux_siginfo* info, void* ctxt)
 {
 	int bsd_signum;
 	struct bsd_siginfo binfo;
@@ -139,7 +147,12 @@ void handler_linux_to_bsd(int linux_signum, struct linux_siginfo* info, void* ct
 		sig_handlers[linux_signum] = NULL;
 	}
 
-	handler(bsd_signum, info ? &binfo : NULL, (lc != NULL) ? &bc : NULL);
+	{
+		void* token = __darling_app_handler_enter_hook ? __darling_app_handler_enter_hook() : 0;
+		handler(bsd_signum, info ? &binfo : NULL, (lc != NULL) ? &bc : NULL);
+		if (__darling_app_handler_exit_hook)
+			__darling_app_handler_exit_hook(token);
+	}
 
 	if (lc != NULL)
 	{
@@ -312,4 +325,12 @@ static void mcontext_bsd_to_linux(const struct bsd_mcontext* bm, struct linux_mc
 #endif /* __aarch64__ || __arm64__ */
 
 #undef copyreg
+}
+
+void handler_linux_to_bsd(int signum, struct linux_siginfo* info, void* ctxt)
+{
+	void* token = __darling_signal_enter_hook ? __darling_signal_enter_hook(signum, info, (void*) ctxt) : 0;
+	handler_linux_to_bsd_inner(signum, info, ctxt);
+	if (__darling_signal_exit_hook)
+		__darling_signal_exit_hook(token);
 }
