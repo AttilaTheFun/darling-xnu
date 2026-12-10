@@ -87,6 +87,17 @@ static inline int xattr_is_darwin_visible(const char* name, unsigned long len)
 		if (name[i] != XATTR_LINUX_NAMESPACE[i])
 			return 0;
 	}
+	// x86Sim: chflags' storage (helper/misc/bsdflags.h) is not a Darwin attribute
+	{
+		static const char hidden[] = "user.x86sim.bsdflags";
+		if (len == sizeof(hidden) - 1)
+		{
+			for (i = 0; i < len && name[i] == hidden[i]; i++)
+				;
+			if (i == len)
+				return 0;
+		}
+	}
 	return 1;
 }
 

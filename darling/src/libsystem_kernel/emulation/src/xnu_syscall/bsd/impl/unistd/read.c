@@ -3,6 +3,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/linux_premigration/misc/ioctl.h>
 #include <darling/emulation/conversion/duct_errno.h>
@@ -56,8 +57,12 @@ static long sys_read_common(int fd, void* mem, int len, bool cancelable)
 	{
 		if (ret == -LINUX_EIO && eio_means_eof(fd))
 			return 0;
-		return errno_linux_to_bsd(ret);
+		ret = errno_linux_to_bsd(ret);
 	}
+
+	// on a socket, the error XNU's soreceive() would return (sostate.h)
+	if (ret <= 0 && SOCKET_READ_HOOKED(ret))
+		ret = socket_error_read(fd, ret, 0, socket_watchers != 0);
 
 	return ret;
 }

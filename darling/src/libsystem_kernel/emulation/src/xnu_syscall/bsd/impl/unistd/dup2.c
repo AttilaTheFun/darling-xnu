@@ -7,6 +7,8 @@
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/common/guarded/table.h>
+#include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
@@ -16,6 +18,7 @@ extern void kqueue_dup(int oldfd, int newfd);
 long sys_dup2(int fd_from, int fd_to)
 {
 	int ret;
+	unsigned long long replacing = 0;
 
 	// dup2(2): EBADF for a target beyond the descriptor limit
 	if (nofile_limit_exceeded(fd_to))
@@ -25,6 +28,10 @@ long sys_dup2(int fd_from, int fd_to)
 		__simple_kprintf("*** Someone tried to close a guarded FD (%d) via dup2! ***", fd_to);
 		__simple_abort();
 	}
+
+	// what fd_to was, if this replaces it
+	if (fd_from != fd_to)
+		replacing = socket_tables_replacing(fd_to);
 
 	#if defined(__NR_dup2)
 		ret = LINUX_SYSCALL2(__NR_dup2, fd_from, fd_to);
@@ -39,12 +46,17 @@ long sys_dup2(int fd_from, int fd_to)
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 	else {
+		// fd_to was closed, as by close(): its knotes go (XNU's dup2() closes it with knote_fdclose())
+		if (fd_from != fd_to) {
+			socket_tables_replaced(fd_to, replacing);
+			kqueue_closed_fd(fd_to);
+		}
 		kqueue_dup(fd_from, fd_to);
+		socket_tables_dup(fd_from, fd_to);
 		if (fd_from != fd_to) {
 			// fd_to was closed and now refers to fd_from's file.
 			bpf_device_close(fd_to);
 			bpf_device_dup(fd_from, fd_to);
-			nosigpipe_dup(fd_from, fd_to);
 		}
 	}
 

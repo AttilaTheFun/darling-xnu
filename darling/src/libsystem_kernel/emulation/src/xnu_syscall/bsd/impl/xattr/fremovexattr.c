@@ -1,3 +1,4 @@
+#include <sys/errno.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/xattr/fremovexattr.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/xattr/xattr_utils.h>
 

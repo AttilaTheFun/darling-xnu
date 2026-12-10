@@ -1,4 +1,6 @@
 #define ioctl __real_ioctl
+#include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <mach/mach_traps.h>
 #include <mach/thread_switch.h>
 #include <mach/vm_statistics.h>
@@ -16,11 +18,12 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
+#include <darling/emulation/conversion/mman/duct_mman.h>
 
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
 
-#define UNIMPLEMENTED_TRAP() { char msg[] = "Called unimplemented Mach trap: "; write(2, msg, sizeof(msg)-1); write(2, __FUNCTION__, sizeof(__FUNCTION__)-1); write(2, "\n", 1); }
+#define UNIMPLEMENTED_TRAP() { char msg[] = "Called unimplemented Mach trap: "; write(2, msg, sizeof(msg)-1); write(2, __FUNCTION__, sizeof(__FUNCTION__)-1); write(2, "\n", 1); x86sim_unsupported(__FUNCTION__, 0); }
 
 mach_port_name_t mach_reply_port_impl(void)
 {
@@ -118,6 +121,13 @@ kern_return_t semaphore_signal_trap_impl(
 				mach_port_name_t signal_name)
 {
 	int code = dserver_rpc_semaphore_signal(signal_name);
+
+	// x86Sim: experiment — retry transient send failures to darlingserver
+	for (int i = 0; i < 50 && (code == -111 /* ECONNREFUSED */ || code == -11 /* EAGAIN */); i++) {
+		struct timespec ts = { 0, 2000000 };
+		LINUX_SYSCALL(__NR_nanosleep, &ts, NULL);
+		code = dserver_rpc_semaphore_signal(signal_name);
+	}
 
 	if (code < 0) {
 		__simple_printf("semaphore_signal failed (internally): %d\n", code);
@@ -253,6 +263,97 @@ kern_return_t _kernelrpc_mach_vm_allocate_trap_impl(
 	}
 }
 
+// x86Sim: mach_vm_map(copy=TRUE) of a memory entry into this task (libsyscall mach_vm.c), done here instead of by
+// darlingserver. The MIG routine had darlingserver allocate the pages in this process with an S2C mmap (a round trip
+// to this thread) and write the snapshot into them with process_vm_writev, taking every page fault remotely: ~26 us
+// of darlingserver per call, and libxpc maps each out-of-line xpc_data (> 16 KB) this way (~1800/s, ~30 per frame on
+// an idle visionOS device). Now darlingserver hands over the entry's memfd and the range (x86sim_entry_copy_fd), and
+// this allocates private memory as the vm_map trap does and preads the same bytes into it: the same private snapshot
+// of the entry's current contents, the same protection (cur_protection plus write, as darlingserver gave it) and
+// placement flags. Anything else returns MACH_SEND_INVALID_DEST and the caller uses the MIG routine: another task,
+// unusual flags, frozen snapshots (>= 256 KB, darlingserver shares those pages), and a darlingserver too old to know
+// the call (probed once per process with x86sim_memfd_for_region(0, 0): a call number the server doesn't know is
+// dropped and its caller would wait for ever).
+static int x86sim_entry_copy_supported = -1;
+
+kern_return_t __darling_x86sim_vm_map_copy(
+				mach_port_name_t target,
+				mach_vm_address_t *address,
+				mach_vm_size_t size,
+				mach_vm_offset_t mask,
+				int flags,
+				mach_port_name_t object,
+				memory_object_offset_t offset,
+				vm_prot_t cur_protection)
+{
+	if (target != mach_task_self() || size == 0)
+		return MACH_SEND_INVALID_DEST;
+	if ((flags & ~(VM_FLAGS_ANYWHERE | VM_FLAGS_OVERWRITE | VM_FLAGS_RETURN_DATA_ADDR | VM_FLAGS_ALIAS_MASK)) != 0
+		|| (flags >> 24) == VM_MEMORY_REALLOC)
+		return MACH_SEND_INVALID_DEST;
+
+	if (x86sim_entry_copy_supported < 0)
+	{
+		int probe_fd = -1;
+		uint64_t caps = 0;
+		uint32_t shared = 0;
+		int code = dserver_rpc_x86sim_memfd_for_region(0, 0, &probe_fd, &caps, &shared);
+		if (probe_fd >= 0)
+			LINUX_SYSCALL1(__NR_close, probe_fd);
+		x86sim_entry_copy_supported = (code == 0 && (caps & 1)) ? 1 : 0;
+	}
+	if (!x86sim_entry_copy_supported)
+		return MACH_SEND_INVALID_DEST;
+
+	int fd = -1;
+	uint64_t file_offset = 0, map_size = 0, data_adjust = 0;
+	if (dserver_rpc_x86sim_entry_copy_fd(object, offset, size, flags, &fd, &file_offset, &map_size, &data_adjust) != 0 || fd < 0)
+		return MACH_SEND_INVALID_DEST;
+
+	mach_vm_address_t addr = *address;
+	kern_return_t kr = KERN_SUCCESS;
+	if ((flags & VM_FLAGS_ANYWHERE) && mask == 0)
+	{
+		// the usual case: as the vm_map trap's mmap, but MAP_POPULATE: the pages are allocated in one go, not by a
+		// fault per page during the pread (64 KB: 6.5 instead of 9.5 us natively)
+		long r = LINUX_SYSCALL6(__NR_mmap, addr, map_size, (cur_protection | VM_PROT_WRITE) & 7,
+			LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS | 0x8000 /* LINUX_MAP_POPULATE */, -1, 0);
+		if ((unsigned long)r > (unsigned long)-4096)
+			kr = KERN_NO_SPACE;
+		else
+			addr = r;
+	}
+	else
+		kr = _kernelrpc_mach_vm_map_trap_impl(target, &addr, map_size, mask,
+			flags & (VM_FLAGS_ANYWHERE | VM_FLAGS_OVERWRITE), cur_protection | VM_PROT_WRITE);
+	if (kr != KERN_SUCCESS)
+	{
+		LINUX_SYSCALL1(__NR_close, fd);
+		return kr;
+	}
+
+	uint64_t done = 0;
+	while (done < map_size)
+	{
+		long n = LINUX_SYSCALL(__NR_pread64, fd, (void*)(addr + done), map_size - done, file_offset + done);
+		if (n == -LINUX_EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		done += n;
+	}
+	LINUX_SYSCALL1(__NR_close, fd);
+	if (done < map_size)
+	{
+		// the entry is always as large as the range (darlingserver checked): failing here is unexpected
+		LINUX_SYSCALL2(__NR_munmap, addr, map_size);
+		return MACH_SEND_INVALID_DEST;
+	}
+
+	*address = addr + data_adjust;
+	return KERN_SUCCESS;
+}
+
 kern_return_t _kernelrpc_mach_vm_deallocate_trap_impl(
 				mach_port_name_t target,
 				mach_vm_address_t address,
@@ -295,6 +396,71 @@ kern_return_t _kernelrpc_mach_vm_deallocate_trap_impl(
 	}
 }
 
+// x86Sim: purgeable memory. Darling never purges anything (VM_FLAGS_PURGABLE allocations are
+// plain anonymous memory), so every object is and stays nonvolatile: SET_STATE succeeds and
+// reports the old state as VM_PURGABLE_NONVOLATILE ("not emptied"), GET_STATE reports it too.
+// The unimplemented trap failed with KERN_FAILURE; Apple's SQLite page cache (purgeableCache*,
+// vm_purgable_control on every chunk retain/unpin) then failed page fetches.
+kern_return_t _kernelrpc_mach_vm_purgable_control_trap_impl(
+				mach_port_name_t target,
+				mach_vm_offset_t address,
+				int control,
+				int* state
+)
+{
+	if (target != 0 && target != mach_task_self())
+		return MACH_SEND_INVALID_DEST;
+
+	switch (control)
+	{
+		// Align 1: 2 is VM_PURGABLE_PURGE_ALL and 3 VM_PURGABLE_SET_STATE_FROM_KERNEL (osfmk/mach/vm_purgable.h); they
+		// were swapped. XNU's mach_vm_purgable_control (vm_user.c) refuses FROM_KERNEL from user space.
+		case 0: // VM_PURGABLE_SET_STATE
+		case 1: // VM_PURGABLE_GET_STATE
+			if (state == NULL)
+				return KERN_INVALID_ARGUMENT;
+			*state = 0; // VM_PURGABLE_NONVOLATILE
+			return KERN_SUCCESS;
+		case 2: // VM_PURGABLE_PURGE_ALL
+			return KERN_SUCCESS;
+		default:
+			return KERN_INVALID_ARGUMENT;
+	}
+}
+
+// x86Sim (Align 1): set_maximum for _kernelrpc_mach_vm_protect_trap: each mapping of [start, end) (from
+// /proc/self/maps) gets its current protection & max. KERN_INVALID_ADDRESS if part of the range is unmapped (XNU).
+static kern_return_t x86sim_protect_max(unsigned long start, unsigned long end, int max)
+{
+	struct simple_readline_buf rbuf;
+	char line[512];
+	unsigned long covered = start;
+	int fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/maps", 0 /* O_RDONLY */, 0);
+	if (fd < 0)
+		return KERN_SUCCESS; // can't look: leave it as is (never grant)
+	__simple_readline_init(&rbuf);
+	while (covered < end && __simple_readline(fd, &rbuf, line, sizeof(line)))
+	{
+		const char* p;
+		unsigned long lo = __simple_atoi16(line, &p);
+		unsigned long hi = __simple_atoi16(p + 1, &p);
+		p++;
+		if (hi <= covered)
+			continue;
+		if (lo >= end)
+			break;
+		if (lo > covered)
+			break; // hole
+		int cur = (p[0] == 'r' ? PROT_READ : 0) | (p[1] == 'w' ? PROT_WRITE : 0) | (p[2] == 'x' ? PROT_EXEC : 0);
+		unsigned long b = hi < end ? hi : end;
+		if ((cur & max) != cur)
+			mprotect((void*)covered, b - covered, cur & max);
+		covered = b;
+	}
+	LINUX_SYSCALL(__NR_close, fd);
+	return covered >= end ? KERN_SUCCESS : KERN_INVALID_ADDRESS;
+}
+
 kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
 				mach_port_name_t target,
 				mach_vm_address_t address,
@@ -316,11 +482,31 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
 	if (new_protection & VM_PROT_EXECUTE)
 		prot |= PROT_EXEC;
 
-	ret = mprotect((void*)address, size, prot);
+	// x86Sim (Align 1): XNU's vm_map_protect works on the whole pages the range touches and, with set_maximum, sets
+	// the maximum protection and lowers the current one to it (current &= new max): it never grants a right.
+	// set_maximum was ignored, so vm_protect(..., TRUE, VM_PROT_ALL) made read-only or guard pages writable.
+	// Linux has no maximum protection: each mapping in the range keeps (its protection & new_protection).
+	{
+		unsigned long start = (unsigned long)address & ~4095UL;
+		unsigned long end = ((unsigned long)address + size + 4095UL) & ~4095UL;
+		if (size == 0)
+			return KERN_SUCCESS;
+		if (end < start)
+			return KERN_INVALID_ARGUMENT;
+		if (set_maximum)
+			return x86sim_protect_max(start, end, prot);
+		ret = mprotect((void*)start, end - start, prot);
+	}
 	if (ret == -1)
-		return KERN_FAILURE;
+		return KERN_INVALID_ADDRESS; // XNU: an unmapped page in the range
 
 	return KERN_SUCCESS;
+}
+
+static int prot_to_linux(int prot)
+{
+	// Linux PROT_* = BSD PROT_* for READ (1), WRITE (2), EXEC (4)
+	return prot & 7;
 }
 
 kern_return_t _kernelrpc_mach_vm_map_trap_impl(
@@ -347,36 +533,39 @@ kern_return_t _kernelrpc_mach_vm_map_trap_impl(
 	if (cur_protection & VM_PROT_EXECUTE)
 		prot |= PROT_EXEC;
 
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0x100000
-#endif
-	// XNU fails a fixed request over existing mappings (KERN_NO_SPACE) unless
-	// VM_FLAGS_OVERWRITE is given; callers such as libmalloc's nano region probe rely on that.
-	const int fixed_no_overwrite =!(flags & VM_FLAGS_ANYWHERE) && !(flags & VM_FLAGS_OVERWRITE);
-	if (!(flags & VM_FLAGS_ANYWHERE))
-		posix_flags |= fixed_no_overwrite ? MAP_FIXED_NOREPLACE : MAP_FIXED;
-	if ((flags >> 24) == VM_MEMORY_REALLOC) {
-		// Grow the mapping ending at *address in place. Linux only expands in place
-		// when the old range ends at the vma end, and old_addr must be page-aligned.
-		addr = (void*)__linux_mremap(((char*)*address) - vm_page_size, vm_page_size, vm_page_size + size, 0, NULL);
-		if (addr == MAP_FAILED)
-			return KERN_FAILURE;
-		// Return here: mremap's result sits one page below *address, so the fixed
-		// mapping check below would munmap the grown region and report KERN_NO_SPACE.
-		return KERN_SUCCESS;
+	// x86Sim (Align 1): XNU's vm_map_enter fails a fixed request without VM_FLAGS_OVERWRITE over anything already
+	// mapped (KERN_NO_SPACE); MAP_FIXED replaced whatever was there, so a fixed allocation that should have failed
+	// silently unmapped another allocation (libmalloc's xzone realloc-in-place asks for the segment after its own with
+	// VM_FLAGS_FIXED and relies on the failure). Now MAP_FIXED_NOREPLACE unless OVERWRITE, and the failures return
+	// KERN_NO_SPACE as XNU does (libmalloc's mvm_allocate_pages retries from the bottom on exactly that code).
+	if ((flags >> 24) == VM_MEMORY_REALLOC && !(flags & VM_FLAGS_ANYWHERE))
+		addr = (void*)__linux_mremap(((char*)*address) - 0x1000, 0x1000, 0x1000 + size, 0, NULL);
+	else if (!(flags & VM_FLAGS_ANYWHERE) && !(flags & VM_FLAGS_OVERWRITE))
+	{
+		long r = LINUX_SYSCALL6(__NR_mmap, *address, size, prot_to_linux(prot),
+			LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS | 0x4000 /* LINUX_MAP_NORESERVE, as sys_mmap */
+			| 0x100000 /* LINUX_MAP_FIXED_NOREPLACE */, -1, 0);
+		if (r == -LINUX_EEXIST || r == -LINUX_ENOMEM)
+			return KERN_NO_SPACE;
+		if ((unsigned long)r > (unsigned long)-4096)
+			return KERN_INVALID_ARGUMENT;
+		if (r != (long)*address)
+		{
+			// a kernel before 4.17 took the flag as a hint
+			LINUX_SYSCALL2(__NR_munmap, r, size);
+			return KERN_NO_SPACE;
+		}
+		addr = (void*)r;
 	}
-	else {
+	else
+	{
+		if (!(flags & VM_FLAGS_ANYWHERE))
+			posix_flags |= MAP_FIXED;
 		addr = mmap((void*)*address, size, prot, posix_flags, -1, 0);
 	}
-
+	
 	if (addr == MAP_FAILED)
 	{
-		return (fixed_no_overwrite && errno == EEXIST) ? KERN_NO_SPACE : KERN_FAILURE;
-	}
-	if (fixed_no_overwrite && (uintptr_t)addr != (uintptr_t)*address)
-	{
-		// Kernels without MAP_FIXED_NOREPLACE treat it as a hint.
-		munmap(addr, size);
 		return KERN_NO_SPACE;
 	}
 	
@@ -678,6 +867,52 @@ kern_return_t _kernelrpc_mach_port_type_impl(
 	return code;
 };
 
+// x86Sim: for iokitd (see host_darling_set_io_master_port in darlingserver)
+VISIBLE
+kern_return_t __darling_set_io_master_port(mach_port_name_t port)
+{
+	int code = dserver_rpc_set_io_master_port(port);
+	return code < 0 ? KERN_FAILURE : code;
+}
+
+// x86Sim: darlingserver has no bank attribute manager, so a voucher made only of
+// bank attributes cannot be created. Such a voucher carries no other state; return
+// the empty voucher (MACH_VOUCHER_NULL), as XNU does for empty recipes. libdispatch
+// asks for one for every process and copes with a null task voucher.
+static bool recipes_only_bank(const void* recipes, int recipes_size)
+{
+	const char* p = recipes;
+	const char* end = p + recipes_size;
+
+	if (recipes_size <= 0)
+		return false;
+	while (p < end)
+	{
+		const mach_voucher_attr_recipe_data_t* r = (const mach_voucher_attr_recipe_data_t*) p;
+		if ((const char*) (r + 1) > end || r->key != MACH_VOUCHER_ATTR_KEY_BANK)
+			return false;
+		p += sizeof(*r) + r->content_size;
+	}
+	return true;
+}
+
+kern_return_t host_create_mach_voucher_impl(mach_port_name_t host, void* recipes, int recipes_size, mach_port_name_t* voucher)
+{
+	int code = dserver_rpc_host_create_mach_voucher(host, recipes, recipes_size, voucher);
+
+	if (code < 0) {
+		__simple_printf("host_create_mach_voucher failed (internally): %d\n", code);
+		__simple_abort();
+	}
+
+	if (code != KERN_SUCCESS && recipes_only_bank(recipes, recipes_size)) {
+		*voucher = MACH_PORT_NULL;
+		return KERN_SUCCESS;
+	}
+
+	return code;
+}
+
 kern_return_t macx_swapon_impl(
 				uint64_t filename,
 				int flags,
@@ -837,17 +1072,23 @@ kern_return_t pid_for_task_impl(
 	return code;
 }
 
-kern_return_t mach_generate_activity_id_impl(mach_port_name_t task, int i, uint64_t* id)
-{
-	// The server's XNU trap validates the count and copies the result to
-	// this task, like the other pointer-bearing Mach RPCs.
-	int code = dserver_rpc_mach_generate_activity_id(task, i, id);
-	if (code < 0) {
-		__simple_printf("mach_generate_activity_id failed (internally): %d\n", code);
-		__simple_abort();
-	}
+// x86Sim: hand out `count` consecutive activity ids (libdispatch reserves blocks of
+// them for tracing and crashes without). XNU uses one global counter; here the pid in
+// the high bits keeps ids from different processes apart. Ids stay below 2^56
+// (firehose activity id mask) and are never 0.
+extern long sys_getpid(void);
 
-	return code;
+kern_return_t mach_generate_activity_id_impl(mach_port_name_t task, int count, uint64_t* id)
+{
+	static uint64_t next = 0;
+	uint64_t first;
+
+	if (count <= 0 || count > 1024 || id == NULL)
+		return KERN_INVALID_ARGUMENT;
+
+	first = __atomic_fetch_add(&next, (uint64_t) count, __ATOMIC_RELAXED);
+	*id = (((uint64_t) sys_getpid() & 0xffffff) << 32) + first + 1;
+	return KERN_SUCCESS;
 }
 
 mach_port_name_t mk_timer_create_impl(void)
@@ -881,6 +1122,18 @@ kern_return_t mk_timer_arm_impl(mach_port_name_t name, uint64_t expire_time)
 	}
 
 	return code;
+}
+
+// x86Sim: mach trap 95 (mk_timer_arm_leeway) was unimplemented ("Unimplemented mach trap (95)"), so a timer armed with it
+// never fired. SpringBoard's status-bar clock is driven by one (SpringBoardFoundation's SBFMachNextMinuteDateProvider
+// arms an mk_timer for the next minute with mk_timer_arm_leeway): the time stayed at the boot minute. The deadline is in
+// mach_absolute_time() units, or mach_continuous_time() with MK_TIMER_CONTINUOUS; both are the same clock here (no
+// sleep), so it is armed as mk_timer_arm(). The leeway only lets XNU coalesce; MK_TIMER_CRITICAL only picks a queue.
+kern_return_t mk_timer_arm_leeway_impl(mach_port_name_t name, uint64_t mk_timer_flags, uint64_t expire_time, uint64_t mk_leeway)
+{
+	(void) mk_timer_flags;
+	(void) mk_leeway;
+	return mk_timer_arm_impl(name, expire_time);
 }
 
 kern_return_t mk_timer_cancel_impl(mach_port_name_t name, uint64_t *result_time)

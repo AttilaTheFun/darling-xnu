@@ -40,7 +40,31 @@ static bool use_per_thread_driver_fd = false;
 
 extern void _xtrace_postfork_child(void);
 
-void mach_driver_init(const char** applep)
+#ifndef VARIANT_DYLD
+// x86Sim: set by __libkernel_init in an arm64 iOS-simulator process (host/arm64host, which mldr runs in place of an
+// arm64-only Mach-O; X86SIM_A64_EXE in the environment). Its guest libdispatch and friends call this native
+// libsystem_kernel/pthread through the JIT's thunks, so it needs what a foreign libSystem gets (kevent workqueues,
+// workloops, the simulator host kernel version).
+bool darling_x86sim_arm64;
+
+// True when libSystem is not Darling's (e.g. an iOS simulator runtime's)
+bool darling_foreign_libsystem(void)
+{
+	return darling_x86sim_arm64 || (_libkernel_functions != NULL && !darling_libkernel_functions_present());
+}
+
+// For a foreign libSystem, find a hook that Darling's libSystem would have
+// provided by overriding a weak symbol (e.g. libkqueue_sim's __darling_sim_*).
+// Returns NULL for Darling's own libSystem or if the hook isn't loaded.
+void* darling_foreign_hook(const char* name)
+{
+	if (!darling_foreign_libsystem() || _libkernel_functions->dlsym == NULL)
+		return NULL;
+	return _libkernel_functions->dlsym((void*) -2 /* RTLD_DEFAULT */, name);
+}
+#endif
+
+static void elfcalls_from_applep(const char** applep)
 {
 #if defined(__aarch64__)
 	// Both the static dyld copy and the dynamic kernel copy publish TSD. The
@@ -56,8 +80,6 @@ void mach_driver_init(const char** applep)
 		}
 	}
 #endif
-
-#ifdef VARIANT_DYLD
 	if (applep != NULL)
 	{
 		int i;
@@ -73,10 +95,17 @@ void mach_driver_init(const char** applep)
 			}
 		}
 	}
+}
+
+void mach_driver_init(const char** applep)
+{
+#ifdef VARIANT_DYLD
+	elfcalls_from_applep(applep);
 #else
-	// ask for elfcalls already set up by dyld
-	void* (*p2)(void) = NULL;
-	if (_libkernel_functions && _libkernel_functions->dyld_func_lookup) {
+	if (darling_libkernel_functions_present())
+	{
+		// ask for elfcalls already set up by dyld
+		void* (*p2)(void) = NULL;
 		_libkernel_functions->dyld_func_lookup("__dyld_get_elfcalls", (void**)&p2);
 		if (p2) {
 			_elfcalls = p2();
@@ -87,6 +116,17 @@ void mach_driver_init(const char** applep)
 			if (_elfcalls && get_size)
 				_elfcalls_size = get_size();
 #endif
+		}
+	}
+	else
+	{
+		// A foreign (e.g. iOS simulator) libSystem: no dyld_func_lookup, but mldr's apple strings are passed through
+		if (applep)
+			elfcalls_from_applep(applep);
+		if (!_elfcalls)
+		{
+			__simple_printf("mach_driver_init: foreign libSystem and no elf_calls in apple strings\n");
+			__builtin_trap();
 		}
 	}
 

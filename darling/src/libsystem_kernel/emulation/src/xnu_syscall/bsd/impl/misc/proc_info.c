@@ -1,4 +1,3 @@
-#include <darling/emulation/common/string.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/proc_info.h>
 
 #define PRIVATE 1
@@ -9,11 +8,11 @@
 #include <netinet/in.h>
 #include <sys/proc_info.h>
 #include <mach/vm_prot.h>
+#include <mach/message.h> // x86Sim: audit_token_t (p_idversion)
 #include <stdbool.h>
 #include <sys/proc.h>
-#include <sys/resource.h>
-#include <sys/sysctl.h>
 #include <stddef.h>
+#include <darling/emulation/conversion/dirent/getdirentries.h> // x86Sim
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/dirent/getdirentries.h>
@@ -28,33 +27,35 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/readlink.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/stat/stat.h>
 #include <darling/emulation/common/simple.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
+#include <sys/signal.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readline.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_proc.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readline.h>
+
+#include <darlingserver/rpc.h>
+// upstream's descriptor info (PROC_PIDLISTFDS, proc_pidfdinfo)
+extern void* malloc(__SIZE_TYPE__ size);
+extern void free(void* ptr);
+#include <darling/emulation/common/string.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/stat.h>
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/conversion/duct_errno.h>
 
-#include <darlingserver/rpc.h>
-
 #define LINUX_PR_SET_NAME 15
 
-// glibc bits/confname.h, for native_sysconf()
-#define LINUX_SC_CLK_TCK 2
-#define LINUX_SC_PAGESIZE 30
-
 static long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int32_t bufsize);
-static long _proc_pidinfo_pidrusage(int32_t pid, uint32_t flavor, void* buffer, int32_t bufsize);
-static long _proc_pidinfo_vnodepathinfo(int32_t pid, void* buffer, int32_t bufsize);
+long x86sim_dirtycontrol(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int32_t bufsize); // x86Sim
 static long _proc_pidfdinfo(int32_t pid, uint32_t flavor, int fd, void* buffer, int32_t bufsize);
 static long _proc_pidinfo_listfds(int32_t pid, void* buffer, int32_t bufsize);
-static long _proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int32_t bufsize);
 
 extern __SIZE_TYPE__ strlen(const char *s);
 extern void *memset(void *s, int c, __SIZE_TYPE__ n);
@@ -63,9 +64,157 @@ extern char *strcpy(char *dest, const char *src);
 extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
 extern int strncmp (const char * str1, const char * str2, __SIZE_TYPE__ num);
 extern char *strchr(char *str, int character);
-extern void* malloc(__SIZE_TYPE__ len);
-extern void free(void* ptr);
-extern int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* buflen);
+
+// x86Sim: proc_listpids/proc_listallpids (proc_info callnum 1): pids from /proc of the container's pid namespace.
+// type = PROC_ALL_PIDS/PGRP_ONLY/PPID_ONLY/UID_ONLY/RUID_ONLY/TTY_ONLY, typeinfo = the pgrp/ppid/uid.
+// Like XNU, returns the number of bytes written, or (buffer NULL) a size estimate.
+static long _proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int32_t bufsize)
+{
+	int fd, ret;
+	char dents[1024];
+	long basep = 0;
+	int count = 0, max = (buffer && bufsize > 0) ? bufsize / (int)sizeof(int) : 0;
+	int* out = (int*) buffer;
+	static int uid = -1;
+
+	if (type < PROC_ALL_PIDS || type > PROC_KDBG_ONLY)
+		return -EINVAL;
+	if (uid == -1)
+		uid = sys_getuid();
+
+	fd = sys_open_nocancel("/proc", BSD_O_RDONLY | BSD_O_DIRECTORY, 0);
+	if (fd < 0)
+		return fd;
+
+	while ((ret = sys_getdirentries(fd, dents, sizeof(dents), &basep)) > 0)
+	{
+		int pos = 0;
+		while (pos < ret)
+		{
+			struct bsd_dirent* dent = (struct bsd_dirent*) &dents[pos];
+			pos += dent->d_reclen;
+
+			if (dent->d_name[0] < '1' || dent->d_name[0] > '9')
+				continue;
+
+			int p = __simple_atoi(dent->d_name, NULL);
+			bool match = true;
+
+			if (type == PROC_PGRP_ONLY || type == PROC_PPID_ONLY || type == PROC_TTY_ONLY)
+			{
+				char path[64], stat[1024];
+				char* statptr = stat;
+				const char* elem;
+				__simple_sprintf(path, "/proc/%d/stat", p);
+				if (!read_string(path, stat, sizeof(stat)))
+					continue;
+				skip_stat_elems(&statptr, 3); // pid, comm, state
+				elem = next_stat_elem(&statptr); // ppid
+				if (elem && type == PROC_PPID_ONLY)
+					match = __simple_atoi(elem, NULL) == (int)typeinfo;
+				elem = next_stat_elem(&statptr); // pgrp
+				if (elem && type == PROC_PGRP_ONLY)
+					match = __simple_atoi(elem, NULL) == (int)typeinfo;
+				if (type == PROC_TTY_ONLY)
+				{
+					next_stat_elem(&statptr); // session
+					elem = next_stat_elem(&statptr); // tty_nr
+					match = elem && __simple_atoi(elem, NULL) == (int)typeinfo;
+				}
+			}
+			else if (type == PROC_UID_ONLY || type == PROC_RUID_ONLY)
+				match = (int)typeinfo == uid; // everything in the container runs as one user
+			else if (type == PROC_KDBG_ONLY)
+				match = false;
+
+			if (!match)
+				continue;
+			if (out)
+			{
+				if (count >= max)
+					goto done;
+				out[count] = p;
+			}
+			count++;
+		}
+	}
+done:
+	close_internal(fd);
+
+	if (!out)
+		return (count + 20) * sizeof(int);
+	return count * sizeof(int);
+}
+
+// x86Sim (Align 1): proc_pid_rusage(pid, flavor, buffer) = proc_info(PROC_INFO_CALL_PIDRUSAGE). It was ENOTSUP;
+// launchd_sim (job accounting at exit), securityd and mobileassetd ask at boot. XNU (bsd/kern/proc_info.c
+// proc_pid_rusage -> kern_resource.c proc_get_rusage) writes the whole rusage_info_v<flavor> (libproc passes no size)
+// and EINVAL for a flavor above RUSAGE_INFO_CURRENT. From /proc/<pid>/stat and status: CPU times (ns), pageins
+// (major faults), resident size, phys_footprint (RssAnon + RssShmem: the private and shared-anonymous memory a
+// device's footprint counts), lifetime max footprint (VmHWM), start time (ns since boot, Darling's mach time).
+static const unsigned short rusage_sizes[] = { 96, 144, 160, 232, 296, 304, 464 }; // v0..v6 (bsd/sys/resource.h)
+
+static uint64_t status_kb(const char* status, const char* key)
+{
+	const char* p = status;
+	int kl = __simple_strlen(key);
+	while (*p)
+	{
+		if (strncmp(p, key, kl) == 0)
+		{
+			p += kl;
+			while (*p == ' ' || *p == '\t' || *p == ':') p++;
+			return __simple_atoi(p, NULL);
+		}
+		while (*p && *p != '\n') p++;
+		if (*p) p++;
+	}
+	return 0;
+}
+
+static long x86sim_pid_rusage(int32_t pid, uint32_t flavor, void* buffer)
+{
+	char path[64], stat[1024], status[4096];
+	char* statptr;
+	const char* elem;
+	if (flavor > 6)
+		return -EINVAL;
+	if (!buffer)
+		return -EFAULT;
+	if (pid <= 0)
+		pid = (int)sys_getpid();
+	__simple_sprintf(path, "/proc/%d/stat", pid);
+	if (!read_string(path, stat, sizeof(stat)))
+		return -ESRCH;
+	__simple_sprintf(path, "/proc/%d/status", pid);
+	if (!read_string(path, status, sizeof(status)))
+		status[0] = 0;
+	uint64_t ri[58];
+	memset(ri, 0, sizeof(ri));
+	statptr = stat;
+	skip_stat_elems(&statptr, 11); // skip until majflt
+	elem = next_stat_elem(&statptr); if (!elem) return -ESRCH;
+	uint64_t majflt = __simple_atoi(elem, NULL);
+	skip_stat_elems(&statptr, 1); // cmajflt
+	elem = next_stat_elem(&statptr); if (!elem) return -ESRCH;
+	uint64_t utime = __simple_atoi(elem, NULL);
+	elem = next_stat_elem(&statptr); if (!elem) return -ESRCH;
+	uint64_t stime = __simple_atoi(elem, NULL);
+	skip_stat_elems(&statptr, 6); // cutime cstime priority nice num_threads itrealvalue
+	elem = next_stat_elem(&statptr); if (!elem) return -ESRCH;
+	uint64_t start = __simple_atoi(elem, NULL);
+	// ri[0..1] = uuid; then the u64 fields in order (index = 2 + field number)
+	ri[2] = utime * 10000000ULL;                                    // ri_user_time
+	ri[3] = stime * 10000000ULL;                                    // ri_system_time
+	ri[6] = majflt;                                                 // ri_pageins
+	ri[8] = status_kb(status, "VmRSS") * 1024;                      // ri_resident_size
+	ri[9] = (status_kb(status, "RssAnon") + status_kb(status, "RssShmem")) * 1024; // ri_phys_footprint
+	ri[10] = start * 10000000ULL;                                   // ri_proc_start_abstime
+	if (flavor >= 4)
+		ri[2 + 28] = status_kb(status, "VmHWM") * 1024;             // ri_lifetime_max_phys_footprint
+	memcpy(buffer, ri, rusage_sizes[flavor]);
+	return 0;
+}
 
 long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
 		uint64_t arg, void* buffer, int32_t bufsize)
@@ -101,103 +250,40 @@ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
 			else
 				return 0; // PROC_SELFSET_PCONTROL (1)
 		}
-		case 8: // dirtycontrol
-			return 0;
-		case PROC_INFO_CALL_PIDRUSAGE: // 9: proc_pidrusage
-			return _proc_pidinfo_pidrusage(pid, flavor, buffer, bufsize);
+		case 8: // dirtycontrol (x86Sim RAM 2: process/memorystatus.c records it for jetsam.py)
+			return x86sim_dirtycontrol(pid, flavor, arg, buffer, bufsize);
 		case 2: // proc_pidinfo
 			return _proc_pidinfo(pid, flavor, arg, buffer, bufsize);
-		case 1: // proc_listpids
-			// `pid` carries the type, `flavor` the typeinfo (pgid, ppid, uid...)
-			return _proc_listpids(pid, flavor, buffer, bufsize);
+		case 1: // proc_listpids (x86Sim)
+			return _proc_listpids((uint32_t)pid, flavor, buffer, bufsize);
+		case 7: // PROC_INFO_CALL_TERMINATE: proc_terminate (x86Sim RAM 7)
+		{
+			// launchd_sim tears down a dead client's process-scoped XPC services (ServiceType Application) and stops
+			// jobs with proc_terminate(). Unsupported, every such service outlived its client for good ("could not
+			// terminate service: 45", "Abandoning PID"). XNU sends SIGKILL to a clean dirty-tracked process (memorystatus)
+			// and SIGTERM otherwise, and returns the signal; launchd escalates to SIGKILL itself after its timeout.
+			if (pid <= 0 || pid == (int)sys_getpid())
+				return -EPERM;
+			int sig = SIGTERM;
+			uint32_t st = 0;
+			if (x86sim_dirtycontrol(pid, 3 /* PROC_DIRTYCONTROL_GET */, 0, &st, sizeof st) >= 0
+					&& (st & 1 /* TRACKED */) && !(st & 4 /* IS_DIRTY */))
+				sig = SIGKILL;
+			long r = sys_kill(pid, sig, 1);
+			if (r < 0)
+				return r;
+			return sig;
+		}
+		case 9: // PROC_INFO_CALL_PIDRUSAGE: proc_pid_rusage (x86Sim Align 1)
+			return x86sim_pid_rusage(pid, flavor, buffer);
 		case 3: // proc_pidfdinfo
 			return _proc_pidfdinfo(pid, flavor, (int) arg, buffer, bufsize);
 		default:
-			__simple_fprintf(2, "sys_proc_info(): Unsupported callnum: %d\n",
+			__simple_printf("sys_proc_info(): Unsupported callnum: %d\n",
 					callnum);
+			x86sim_unsupported("proc_info", callnum);
 			return -ENOTSUP;
 	}
-}
-
-// XNU's proc_listpids() (bsd/kern/proc_info.c), built on the /proc walk that
-// sysctl(KERN_PROC_*) does, so both see the same processes.
-static long _proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int32_t bufsize)
-{
-	struct kinfo_proc* procs = NULL;
-	unsigned long len = 0;
-	int what, ret, tries, i, n;
-	uint32_t count = 0, maxpids;
-
-	// A NULL buffer asks for a size: XNU answers (nprocs + 20) pids for
-	// every type, so that a fill right after it is unlikely to come up short.
-	if (buffer == NULL)
-	{
-		ret = _sysctl_proc(KERN_PROC_ALL, 0, NULL, &len);
-		if (ret < 0)
-			return ret;
-		return (len / sizeof(struct kinfo_proc) + 20) * sizeof(int);
-	}
-
-	if ((uint32_t) bufsize < sizeof(int))
-		return -ENOMEM;
-	maxpids = (uint32_t) bufsize / sizeof(int);
-
-	switch (type)
-	{
-		case PROC_ALL_PIDS:
-		case PROC_PPID_ONLY: // filtered below; sysctl has no parent filter
-			what = KERN_PROC_ALL;
-			break;
-		case PROC_PGRP_ONLY:
-			what = KERN_PROC_PGRP;
-			break;
-		case PROC_TTY_ONLY:
-			what = KERN_PROC_TTY;
-			break;
-		case PROC_UID_ONLY:
-			what = KERN_PROC_UID;
-			break;
-		case PROC_RUID_ONLY:
-			what = KERN_PROC_RUID;
-			break;
-		default:
-			// PROC_KDBG_ONLY: no process is kdebug-enabled here. XNU matches
-			// nothing for unknown types either.
-			return 0;
-	}
-
-	// Processes may appear between the size query and the fill; retry.
-	for (tries = 0; ; tries++)
-	{
-		len = 0;
-		ret = _sysctl_proc(what, typeinfo, NULL, &len);
-		if (ret < 0)
-			return ret;
-		len += 20 * sizeof(struct kinfo_proc);
-		procs = (struct kinfo_proc*) malloc(len);
-		if (procs == NULL)
-			return -ENOMEM;
-		ret = _sysctl_proc(what, typeinfo, procs, &len);
-		if (ret != -ENOMEM || tries == 2)
-			break;
-		free(procs);
-	}
-	if (ret < 0)
-	{
-		free(procs);
-		return ret;
-	}
-
-	n = len / sizeof(struct kinfo_proc);
-	for (i = 0; i < n && count < maxpids; i++)
-	{
-		if (type == PROC_PPID_ONLY && procs[i].kp_eproc.e_ppid != (pid_t) typeinfo)
-			continue;
-		((int*) buffer)[count++] = procs[i].kp_proc.p_pid;
-	}
-
-	free(procs);
-	return count * sizeof(int);
 }
 
 static bool parse_smaps_firstline(
@@ -221,6 +307,7 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
 static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize);
 static long _proc_pidinfo_taskallinfo(int32_t pid, void* buffer, int32_t bufsize);
 static long _proc_pidinfo_listthreads(int32_t pid, void* buffer, int32_t bufsize);
+uint32_t _proc_platform(int32_t pid); // x86Sim: also used by sysctl kern.osproductversion
 
 long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int32_t bufsize)
 {
@@ -246,6 +333,20 @@ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int
 		{
 			return _proc_pidinfo_tbsdinfo(pid, buffer, bufsize);
 		}
+		case PROC_PIDT_BSDINFOWITHUNIQID: // x86Sim
+		{
+			struct proc_bsdinfowithuniqid* info = buffer;
+			long ret;
+			if (bufsize < sizeof(*info))
+				return -ENOSPC;
+			ret = _proc_pidinfo_tbsdinfo(pid, &info->pbsd, sizeof(info->pbsd));
+			if (ret < 0)
+				return ret;
+			ret = _proc_pidonfo_uniqinfo(pid, &info->p_uniqidentifier, sizeof(info->p_uniqidentifier));
+			if (ret < 0)
+				return ret;
+			return sizeof(*info);
+		}
 		case PROC_PIDTHREADINFO:
 		{
 			return _proc_pidinfo_pidthreadinfo(pid, arg, buffer, bufsize);
@@ -270,10 +371,20 @@ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int
 		{
 			return _proc_pidinfo_listthreads(pid, buffer, bufsize);
 		}
-		case PROC_PIDVNODEPATHINFO:
+		case 30: // PROC_PIDPLATFORMINFO (x86Sim)
 		{
-			return _proc_pidinfo_vnodepathinfo(pid, buffer, bufsize);
+			uint32_t platform;
+			if (bufsize < sizeof(uint32_t))
+				return -ENOMEM;
+			platform = _proc_platform(pid);
+			if (platform == 0)
+				return -ESRCH;
+			*(uint32_t*) buffer = platform;
+			return sizeof(uint32_t);
 		}
+		case 25: // PROC_PIDEXITREASONBASICINFO (x86Sim): no exit reasons are recorded. launchd_sim asks for every exited
+			// job and takes ENOENT as "none"; ENOTSUP made it assert at each exit ("launchd_sim + 186420 ... 0x2d").
+			return -ENOENT;
 		case PROC_PIDLISTFDS:
 		{
 			return _proc_pidinfo_listfds(pid, buffer, bufsize);
@@ -285,10 +396,146 @@ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int
 		}
 		default:
 		{
-			// Unknown flavors fail with EINVAL, silently (see _proc_pidfdinfo).
-			return -EINVAL;
+			__simple_printf("sys_proc_info(): Unsupported pidinfo flavor: %d\n",
+					flavor);
+			x86sim_unsupported("proc_pidinfo", flavor);
+			return -ENOTSUP;
 		}
 	}
+}
+
+static char fakeuuid[16];
+
+/*
+ * x86Sim: the platform of a process (XNU's p_platform): LC_BUILD_VERSION of its main
+ * executable (x86_64 slice), or the LC_VERSION_MIN_* equivalent. 0 if unknown.
+ */
+uint32_t _proc_platform(int32_t pid)
+{
+	char path[1024];
+	uint64_t fullLength = 0;
+	uint32_t hdr[8], platform = 0;
+	long long slice = 0;
+	int fd;
+
+	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
+		return 0;
+	fd = LINUX_SYSCALL(__NR_open, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+	if (fd < 0)
+		return 0;
+
+	if (LINUX_SYSCALL(__NR_pread64, fd, hdr, 8, 0) != 8)
+		goto out;
+	if (__builtin_bswap32(hdr[0]) == 0xcafebabe)
+	{
+		uint32_t n = __builtin_bswap32(hdr[1]), i;
+		for (i = 0; i < n && i < 16; i++)
+		{
+			uint32_t arch[5];
+			if (LINUX_SYSCALL(__NR_pread64, fd, arch, sizeof(arch), 8 + i * sizeof(arch)) != sizeof(arch))
+				goto out;
+			if (__builtin_bswap32(arch[0]) == 0x01000007) // CPU_TYPE_X86_64
+			{
+				slice = __builtin_bswap32(arch[2]);
+				break;
+			}
+		}
+	}
+	if (LINUX_SYSCALL(__NR_pread64, fd, hdr, 32, slice) != 32 || hdr[0] != 0xfeedfacf)
+		goto out;
+
+	{
+		long long off = slice + 32;
+		uint32_t i;
+		for (i = 0; i < hdr[4]; i++)
+		{
+			uint32_t lc[3]; // cmd, cmdsize, platform (LC_BUILD_VERSION)
+			if (LINUX_SYSCALL(__NR_pread64, fd, lc, sizeof(lc), off) != sizeof(lc) || lc[1] < 8)
+				break;
+			if (lc[0] == 0x32) { platform = lc[2]; break; }       // LC_BUILD_VERSION
+			if (lc[0] == 0x24) { platform = 1; break; }           // LC_VERSION_MIN_MACOSX
+			if (lc[0] == 0x25) { platform = 2; break; }           // LC_VERSION_MIN_IPHONEOS
+			off += lc[1];
+		}
+	}
+out:
+	LINUX_SYSCALL(__NR_close, fd);
+	return platform;
+}
+
+/*
+ * x86Sim: the LC_UUID of a process's main executable (XNU's p_uuid), from its file: the arm64 slice (the simulator's
+ * programs; arm64-only Mach-Os run through the JIT), else x86_64, else a thin file's. 0 if found.
+ * logd keys every process's log messages by it ("main:" in its #DECODE errors; logd_helper caches the format strings
+ * under var/db/uuidtext/<uuid>): with zeros nothing a process logged could be decoded, so OSLogStore found nothing.
+ */
+static int _proc_exe_uuid(int32_t pid, unsigned char uuid[16])
+{
+	char path[1024];
+	uint64_t fullLength = 0;
+	uint32_t hdr[8];
+	long long slice = 0;
+	int fd, ret = -1;
+
+	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
+		return -1;
+	fd = LINUX_SYSCALL(__NR_open, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+
+	if (LINUX_SYSCALL(__NR_pread64, fd, hdr, 8, 0) != 8)
+		goto out;
+	if (__builtin_bswap32(hdr[0]) == 0xcafebabe)
+	{
+		uint32_t n = __builtin_bswap32(hdr[1]), i;
+		long long x86 = -1;
+		slice = -1;
+		for (i = 0; i < n && i < 16; i++)
+		{
+			uint32_t arch[5];
+			if (LINUX_SYSCALL(__NR_pread64, fd, arch, sizeof(arch), 8 + i * sizeof(arch)) != sizeof(arch))
+				goto out;
+			if (__builtin_bswap32(arch[0]) == 0x0100000c) // CPU_TYPE_ARM64
+				slice = __builtin_bswap32(arch[2]);
+			else if (__builtin_bswap32(arch[0]) == 0x01000007) // CPU_TYPE_X86_64
+				x86 = __builtin_bswap32(arch[2]);
+		}
+		if (slice < 0)
+			slice = x86;
+		if (slice < 0)
+			goto out;
+	}
+	if (LINUX_SYSCALL(__NR_pread64, fd, hdr, 32, slice) != 32 || hdr[0] != 0xfeedfacf)
+		goto out;
+
+	{
+		long long off = slice + 32;
+		uint32_t i;
+		for (i = 0; i < hdr[4]; i++)
+		{
+			uint32_t lc[2]; // cmd, cmdsize
+			if (LINUX_SYSCALL(__NR_pread64, fd, lc, sizeof(lc), off) != sizeof(lc) || lc[1] < 8)
+				break;
+			if (lc[0] == 0x1b) // LC_UUID
+			{
+				if (LINUX_SYSCALL(__NR_pread64, fd, uuid, 16, off + 8) == 16)
+					ret = 0;
+				break;
+			}
+			off += lc[1];
+		}
+	}
+out:
+	LINUX_SYSCALL(__NR_close, fd);
+	return ret;
+}
+
+// x86Sim: proc_info_extended_id (545): proc_info for a pid, optionally checked against
+// a unique id; the id is not checked here.
+long sys_proc_info_extended_id(uint32_t callnum, int32_t pid, uint32_t flavor, uint32_t flags,
+		uint64_t ext_id, uint64_t arg, void* buffer, int32_t buffersize)
+{
+	return sys_proc_info(callnum, pid, flavor, arg, buffer, buffersize);
 }
 
 static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)
@@ -303,17 +550,31 @@ static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)
 	struct proc_uniqidentifierinfo* info = (struct proc_uniqidentifierinfo*) buffer;
 
 	if (bufsize < sizeof(*info))
-		return -ENOMEM;
+		return -ENOSPC;
 
 	memset(buffer, 0, bufsize);
 
-	// p_uuid is the LC_UUID of the target's main executable, which the loader
-	// recorded with darlingserver when it started the image
-	int uuid_rv = dserver_rpc_get_executable_uuid(pid, info->p_uuid);
-	if (uuid_rv > 0)
-		return -uuid_rv; // ESRCH: no such process
-	if (uuid_rv < 0)
-		memset(info->p_uuid, 0, sizeof(info->p_uuid));
+	if (_proc_exe_uuid(pid, info->p_uuid) != 0)
+		memcpy(info->p_uuid, fakeuuid, sizeof(info->p_uuid));
+
+	// x86Sim: p_idversion, the pid version a process's audit token carries (darlingserver: val[7]). logd keys every
+	// process's log records by (pid, pid version) from the audit token; readers ask for it here (OSLogStore of the
+	// current process found nothing while this was 0).
+	{
+		extern mach_port_t mach_task_self_;
+		extern kern_return_t task_name_for_pid(mach_port_t, int, mach_port_t*);
+		extern kern_return_t task_info(mach_port_t, int, int*, unsigned int*);
+		extern kern_return_t mach_port_deallocate(mach_port_t, mach_port_t);
+		mach_port_t name = MACH_PORT_NULL;
+		if (task_name_for_pid(mach_task_self_, pid, &name) == KERN_SUCCESS && name != MACH_PORT_NULL)
+		{
+			audit_token_t token;
+			unsigned int count = sizeof(token) / sizeof(int);   // TASK_AUDIT_TOKEN_COUNT
+			if (task_info(name, 15 /* TASK_AUDIT_TOKEN */, (int*) &token, &count) == KERN_SUCCESS)
+				info->p_idversion = (int32_t) token.val[7];
+			mach_port_deallocate(mach_task_self_, name);
+		}
+	}
 
 	//////////////////////////
 	// Read info for pid    //
@@ -346,11 +607,6 @@ static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)
 	// Read info for ppid   //
 	//////////////////////////
 
-	if (ppid == 0) {
-		// A parent outside this PID namespace is reported as zero.
-		info->p_puniqueid = 0;
-		return sizeof(*info);
-	}
 	__simple_sprintf(path, "/proc/%d/stat", ppid);
 	if (!read_string(path, stat, sizeof(stat)))
 		return -ESRCH;
@@ -366,20 +622,19 @@ static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)
 	info->p_puniqueid = starttime << 16;
 	info->p_puniqueid |= (ppid & 0xffff);
 
-	// proc_pidinfo reports bytes copied, not a boolean success value.
-	return sizeof(*info);
-#else
-	// This variant does not populate the output structure.
-	return -ENOTSUP;
 #endif
+	return sizeof(struct proc_uniqidentifierinfo); // x86Sim: XNU returns the structure size
 }
+
+// glibc bits/confname.h
+#define _SC_CLK_TCK 2
 
 static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
 {
 	struct proc_bsdinfo* info = (struct proc_bsdinfo*) buffer;
 
 	if (bufsize < sizeof(*info))
-		return -ENOMEM;
+		return -ENOSPC;
 
 	struct proc_bsdshortinfo shortinfo;
 	int err = _proc_pidinfo_shortbsdinfo(pid, &shortinfo, sizeof(shortinfo));
@@ -428,17 +683,53 @@ static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
 
 	uint64_t starttime = __simple_atoi(elem, NULL);
 
-	uint64_t start_sec, start_usec;
-	if (!proc_start_time(starttime, &start_sec, &start_usec))
+	struct rdline_buffer rbuf;
+	int statfd = sys_open("/proc/stat", BSD_O_RDONLY, 0);
+
+	if (statfd < 0)
 		return -ESRCH;
 
-	info->pbi_start_tvsec = start_sec;
-	info->pbi_start_tvusec = start_usec;
+	_readline_init(&rbuf);
+
+	uint64_t btime;
+	const char* line = NULL;
+
+	while ((line = _readline(statfd, &rbuf)) != NULL)
+	{
+		if (strncmp(line, "btime ", 6) == 0)
+		{
+			line += 6;
+			btime = __simple_atoi(line, NULL);
+			break;
+		}
+	}
+
+	close_internal(statfd);
+
+	// if we see `line == NULL`, we didn't break out early, so we didn't see "btime"
+	if (line == NULL) {
+		return -ESRCH;
+	}
+
+	long ticks_per_sec = native_sysconf(_SC_CLK_TCK);
+	uint64_t starttime_secs = starttime / ticks_per_sec;
+	uint64_t starttime_usecs = (starttime % ticks_per_sec) * 1000000 / ticks_per_sec;
+
+	info->pbi_start_tvsec = btime + starttime_secs;
+	info->pbi_start_tvusec = starttime_usecs;
 
 	memcpy(info->pbi_comm, shortinfo.pbsi_comm, sizeof(info->pbi_comm));
-	// pbi_name holds the full basename (up to 2 * MAXCOMLEN - 1 characters), which
-	// proc_name() prefers over pbi_comm
-	darling_process_name(pid, info->pbi_name, sizeof(info->pbi_name));
+	// x86Sim: pbi_name is the long name (2 * MAXCOMLEN), which proc_name() prefers
+	{
+		char cpath[64], comm[32];
+		__simple_sprintf(cpath, "/proc/%d/comm", pid);
+		if (read_string(cpath, comm, sizeof(comm))) {
+			int n = strlen(comm);
+			if (n > 0 && comm[n - 1] == '\n')
+				comm[n - 1] = 0;
+			darling_proc_name(pid, comm, info->pbi_name, sizeof(info->pbi_name));
+		}
+	}
 
 	return sizeof(struct proc_bsdinfo);
 reterr:
@@ -454,7 +745,7 @@ static long _proc_pidinfo_pidthreadinfo(int32_t pid, uint64_t thread_handle, voi
 
 	struct proc_threadinfo* info = (struct proc_threadinfo*) buffer;
 	if (bufsize < sizeof(*info))
-		return -ENOMEM;
+		return -ENOSPC;
 
 	memset(buffer, 0, bufsize);
 
@@ -471,7 +762,7 @@ static long _proc_pidinfo_pidthreadinfo(int32_t pid, uint64_t thread_handle, voi
 	}
 
 	// TODO: Other proc_threadinfo fields
-	return sizeof(*info);
+	return sizeof(struct proc_threadinfo); // x86Sim: XNU returns the structure size
 }
 
 static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
@@ -484,7 +775,7 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 
 	struct proc_bsdshortinfo* info = (struct proc_bsdshortinfo*) buffer;
 	if (bufsize < sizeof(*info))
-		return -ENOMEM;
+		return -ENOSPC;
 
 	memset(buffer, 0, bufsize);
 
@@ -501,9 +792,8 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 
 	// comm
 	READELEM();
-	// the executable's basename, keeping MAXCOMLEN - 1 characters
-	if (!darling_process_name(pid, info->pbsi_comm, sizeof(info->pbsi_comm)))
-		strncpy(info->pbsi_comm, elem, sizeof(info->pbsi_comm));
+	strncpy(info->pbsi_comm, elem, sizeof(info->pbsi_comm));
+	darling_proc_name(pid, elem, info->pbsi_comm, sizeof(info->pbsi_comm)); // x86Sim
 
 	// process state
 	READELEM();
@@ -550,7 +840,7 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 	if (is_64_bit)
 		info->pbsi_flags |= P_LP64;
 
-	return sizeof(*info);
+	return sizeof(struct proc_bsdshortinfo); // x86Sim: XNU returns the structure size
 reterr:
 	return -EINVAL;
 }
@@ -579,7 +869,7 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
 	if (!buffer)
 		return -EFAULT;
 	if (bufsize < sizeof(my_rpi))
-		return -ENOMEM;
+		return -ENOSPC;
 
 	fd = _proc_pidinfo_regionpath_setup(pid, &buf);
 	if (fd < 0)
@@ -622,7 +912,7 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
 	}
 
 	memcpy(buffer, &my_rpi, sizeof(my_rpi));
-	return foundRegion ? 1 : -ESRCH;
+	return foundRegion ? sizeof(struct proc_regionwithpathinfo) : -ESRCH; // x86Sim: XNU returns the structure size
 }
 
 static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, int32_t buffer_size) {
@@ -640,7 +930,7 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
 	if (!buffer)
 		return -EFAULT;
 	if (buffer_size < sizeof(my_rp))
-		return -ENOMEM;
+		return -ENOSPC;
 
 	fd = _proc_pidinfo_regionpath_setup(pid, &readline_buffer);
 	if (fd < 0)
@@ -1540,7 +1830,7 @@ static long _proc_pidinfo_pathinfo(int32_t pid, void* buffer, int32_t bufsize)
 
 	if (rv < 0) 
 	{
-		__simple_fprintf(2, "dserver_rpc_get_executable_path failed internally: %d\n", rv);
+		__simple_printf("dserver_rpc_get_executable_path failed internally: %d\n", rv);
 		__simple_abort();
 	}
 	else if (rv > 0) 
@@ -1553,7 +1843,11 @@ static long _proc_pidinfo_pathinfo(int32_t pid, void* buffer, int32_t bufsize)
 		return rv;
 
 	strncpy(buffer, args.path, bufsize);
-	return strlen(args.path);
+	// x86Sim: XNU's PROC_PIDPATHINFO returns 0 on success (proc_pidpathinfo() never sets retval; libproc's
+	// proc_pidpath() takes the strlen itself). CloudKit's CKPIDIsStillAlive() calls proc_pidinfo() directly and wants
+	// 0 and a non-empty path: with the length here cloudd took every client for dead ("processIsAttached" NO) and
+	// answered every container proxy request with (nil, nil), which trapped syncdefaultsd and amsaccountsd.
+	return 0;
 }
 
 static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize)
@@ -1561,7 +1855,7 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize)
 	if (!buffer)
 		return -EFAULT;
 	if (bufsize < sizeof(struct proc_taskinfo))
-		return -ENOMEM;
+		return -ENOSPC;
 
 	char path[64], stat[1024];
 	char *statptr;
@@ -1608,10 +1902,13 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize)
 	READELEM();
 	uint64_t rss = __simple_atoi(elem, NULL);
 
+	// x86Sim (Align 1): XNU's proc_pidtaskinfo reports sizes in bytes and times in nanoseconds (bsd/kern/proc_info.c
+	// fill_taskprocinfo); /proc/<pid>/stat has rss in pages and times in clock ticks (USER_HZ 100): the resident
+	// size was 4096x too small, the CPU times 10^7x.
 	ti->pti_virtual_size = vsize;
-	ti->pti_resident_size = rss;
-	ti->pti_total_user = utime;
-	ti->pti_total_system = stime;
+	ti->pti_resident_size = rss * 4096;
+	ti->pti_total_user = utime * 10000000ULL;
+	ti->pti_total_system = stime * 10000000ULL;
 	// ti->pti_threads_user
 	// ti->pti_threads_system
 	// ti->pti_policy
@@ -1637,7 +1934,7 @@ static long _proc_pidinfo_taskallinfo(int32_t pid, void* buffer, int32_t bufsize
 	if (!buffer)
 		return -EFAULT;
 	if (bufsize < sizeof(struct proc_taskallinfo))
-		return -ENOMEM;
+		return -ENOSPC;
 	
 	long err = _proc_pidinfo_tbsdinfo(pid, buffer + offsetof(struct proc_taskallinfo, pbsd), sizeof(struct proc_bsdinfo));
 	
@@ -1708,190 +2005,4 @@ static long _proc_pidinfo_listthreads(int32_t pid, void* buffer, int32_t bufsize
 bail:
 	close_internal(fd);
 	return count * sizeof(uint64_t);
-}
-
-long sys_proc_info_extended_id(uint32_t callnum, int32_t pid, uint32_t flavor,
-		uint32_t flags, uint64_t ext_id, uint64_t arg, void* buffer, int32_t bufsize)
-{
-	// NOTE: flags and ext_id (Mach identity token filtering) not yet implemented.
-	// Falling back to standard proc_info is safe for most use cases.
-	(void)flags;
-	(void)ext_id;
-	return sys_proc_info(callnum, pid, flavor, arg, buffer, bufsize);
-}
-
-static long _proc_pidinfo_pidrusage(int32_t pid, uint32_t flavor, void* buffer, int32_t bufsize)
-{
-	if (!buffer)
-		return -EFAULT;
-
-	size_t size;
-	switch (flavor)
-	{
-		case RUSAGE_INFO_V0:
-			size = sizeof(struct rusage_info_v0);
-			break;
-		case RUSAGE_INFO_V1:
-			size = sizeof(struct rusage_info_v1);
-			break;
-		case RUSAGE_INFO_V2:
-			size = sizeof(struct rusage_info_v2);
-			break;
-		case RUSAGE_INFO_V3:
-			size = sizeof(struct rusage_info_v3);
-			break;
-		case RUSAGE_INFO_V4:
-			size = sizeof(struct rusage_info_v4);
-			break;
-		case RUSAGE_INFO_V5:
-			size = sizeof(struct rusage_info_v5);
-			break;
-#ifdef RUSAGE_INFO_V6
-		case RUSAGE_INFO_V6:
-			size = sizeof(struct rusage_info_v6);
-			break;
-#endif
-		default:
-			return -EINVAL;
-	}
-
-	if (bufsize > 0 && (size_t)bufsize < size)
-		return -ENOSPC;
-
-	memset(buffer, 0, size);
-	struct rusage_info_v0* ri = (struct rusage_info_v0*) buffer;
-
-	char path[64], stat[1024];
-	char *statptr;
-	const char* elem;
-
-	if (pid <= 0)
-		pid = sys_getpid();
-
-	__simple_sprintf(path, "/proc/%d/stat", pid);
-	if (!read_string(path, stat, sizeof(stat)))
-		return -ESRCH;
-
-	statptr = stat;
-	skip_stat_elems(&statptr, 9); // skip until minflt
-	elem = next_stat_elem(&statptr);
-	if (!elem) return -EINVAL;
-
-	skip_stat_elems(&statptr, 1); // skip until majflt
-	elem = next_stat_elem(&statptr);
-	if (!elem) return -EINVAL;
-	uint64_t majflt = __simple_atoi(elem, NULL);
-
-	skip_stat_elems(&statptr, 1); // skip until utime
-	elem = next_stat_elem(&statptr);
-	if (!elem) return -EINVAL;
-	uint64_t utime = __simple_atoi(elem, NULL);
-
-	elem = next_stat_elem(&statptr); // stime
-	if (!elem) return -EINVAL;
-	uint64_t stime = __simple_atoi(elem, NULL);
-
-	// cutime, cstime, priority, nice, num_threads, itrealvalue, starttime
-	skip_stat_elems(&statptr, 7);
-	elem = next_stat_elem(&statptr); // vsize
-	elem = next_stat_elem(&statptr); // rss, in pages
-	if (!elem) return -EINVAL;
-	uint64_t rss = __simple_atoi(elem, NULL);
-
-	long ticks_per_sec = native_sysconf(LINUX_SC_CLK_TCK);
-	if (ticks_per_sec <= 0)
-		ticks_per_sec = 100;
-	long page_size = native_sysconf(LINUX_SC_PAGESIZE);
-	if (page_size <= 0)
-		page_size = 4096;
-
-	ri->ri_user_time = (utime * 1000000000ULL) / ticks_per_sec;
-	ri->ri_system_time = (stime * 1000000000ULL) / ticks_per_sec;
-	ri->ri_pageins = majflt;
-	ri->ri_resident_size = rss * page_size;
-	ri->ri_phys_footprint = rss * page_size;
-
-	return 0;
-}
-
-static long _proc_pidinfo_vnodepathinfo(int32_t pid, void* buffer, int32_t bufsize)
-{
-	if (!buffer)
-		return -EFAULT;
-	if (bufsize < sizeof(struct proc_vnodepathinfo))
-		return -ENOSPC;
-
-	struct proc_vnodepathinfo* info = (struct proc_vnodepathinfo*) buffer;
-	memset(info, 0, sizeof(*info));
-
-	if (pid <= 0)
-		pid = sys_getpid();
-
-	char linkpath[64];
-	char target[4096];
-	int ret;
-
-	// 1. CWD
-	__simple_sprintf(linkpath, "/proc/%d/cwd", pid);
-	ret = sys_readlink(linkpath, target, sizeof(target) - 1);
-	if (ret > 0)
-	{
-		target[ret] = '\0';
-		struct vchroot_unexpand_args unex;
-		strncpy(unex.path, target, sizeof(unex.path) - 1);
-		unex.path[sizeof(unex.path) - 1] = '\0';
-		if (vchroot_unexpand(&unex) == 0)
-			strncpy(info->pvi_cdir.vip_path, unex.path, sizeof(info->pvi_cdir.vip_path) - 1);
-		else
-			strncpy(info->pvi_cdir.vip_path, target, sizeof(info->pvi_cdir.vip_path) - 1);
-	}
-	else
-	{
-		strcpy(info->pvi_cdir.vip_path, "/");
-	}
-
-	info->pvi_cdir.vip_vi.vi_type = 2; // VDIR
-	darling_stat64_t st_cwd;
-	if (sys_stat64(info->pvi_cdir.vip_path, &st_cwd) == 0)
-	{
-		info->pvi_cdir.vip_vi.vi_stat.vst_dev = st_cwd.st_dev;
-		info->pvi_cdir.vip_vi.vi_stat.vst_mode = st_cwd.st_mode;
-		info->pvi_cdir.vip_vi.vi_stat.vst_ino = st_cwd.st_ino;
-		info->pvi_cdir.vip_vi.vi_stat.vst_uid = st_cwd.st_uid;
-		info->pvi_cdir.vip_vi.vi_stat.vst_gid = st_cwd.st_gid;
-		info->pvi_cdir.vip_vi.vi_stat.vst_size = st_cwd.st_size;
-	}
-
-	// 2. ROOT
-	__simple_sprintf(linkpath, "/proc/%d/root", pid);
-	ret = sys_readlink(linkpath, target, sizeof(target) - 1);
-	if (ret > 0)
-	{
-		target[ret] = '\0';
-		struct vchroot_unexpand_args unex;
-		strncpy(unex.path, target, sizeof(unex.path) - 1);
-		unex.path[sizeof(unex.path) - 1] = '\0';
-		if (vchroot_unexpand(&unex) == 0)
-			strncpy(info->pvi_rdir.vip_path, unex.path, sizeof(info->pvi_rdir.vip_path) - 1);
-		else
-			strncpy(info->pvi_rdir.vip_path, target, sizeof(info->pvi_rdir.vip_path) - 1);
-	}
-	else
-	{
-		strcpy(info->pvi_rdir.vip_path, "/");
-	}
-
-	info->pvi_rdir.vip_vi.vi_type = 2; // VDIR
-	darling_stat64_t st_root;
-	if (sys_stat64(info->pvi_rdir.vip_path, &st_root) == 0)
-	{
-		info->pvi_rdir.vip_vi.vi_stat.vst_dev = st_root.st_dev;
-		info->pvi_rdir.vip_vi.vi_stat.vst_mode = st_root.st_mode;
-		info->pvi_rdir.vip_vi.vi_stat.vst_ino = st_root.st_ino;
-		info->pvi_rdir.vip_vi.vi_stat.vst_uid = st_root.st_uid;
-		info->pvi_rdir.vip_vi.vi_stat.vst_gid = st_root.st_gid;
-		info->pvi_rdir.vip_vi.vi_stat.vst_size = st_root.st_size;
-	}
-
-	return sizeof(struct proc_vnodepathinfo);
 }

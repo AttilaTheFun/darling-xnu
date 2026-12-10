@@ -8,11 +8,24 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
+#include <darling/emulation/other/mach/foreign_hook.h>
 
 extern void *memcpy(void *dest, const void *src, __SIZE_TYPE__ n);
 extern __SIZE_TYPE__ strlen(const char* src);
 extern char* strcpy(char* dest, const char* src);
 extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
+
+// libkqueue's, when it's there (for-libkqueue.h)
+__attribute__((weak))
+__attribute__((visibility("default")))
+void kqueue_socket_changed(int fd)
+{
+	// x86Sim: on the simulator's libSystem libkqueue is libkqueue_sim, found by name (foreign_hook.h)
+	FOREIGN_HOOK(void (*)(int), foreign, "__darling_sim_kqueue_socket_changed");
+	if (foreign)
+		foreign(fd);
+}
 
 // Must be included after strncpy
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
@@ -81,6 +94,10 @@ static long sys_connect_common(int fd, const void* name, int socklen, bool cance
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 
+	// connected, or failed; a connect still in progress changes nothing yet
+	if (ret != -EINPROGRESS && ret != -EALREADY)
+		SOCKET_CHANGED(fd);
+
 	return ret;
 }
 
@@ -89,59 +106,45 @@ static long sys_connect_common(int fd, const void* name, int socklen, bool cance
 #include <darling/emulation/xnu_syscall/bsd/impl/network/shutdown.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/getsockopt.h>
 
-struct darling_sa_endpoints {
-	unsigned int            sae_srcif;
-	const struct sockaddr   *sae_srcaddr;
-	socklen_t               sae_srcaddrlen;
-	const struct sockaddr   *sae_dstaddr;
-	socklen_t               sae_dstaddrlen;
+// x86Sim: connectx (BSD 447). iOS 27's Network.framework opens every TCP flow with connectx(), not connect(); without it
+// the call failed and NSURLSession reported "The Internet connection appears to be offline" (ENETDOWN on the flow).
+// sa_endpoints_t: sae_srcif (u32), sae_srcaddr, sae_srcaddrlen, sae_dstaddr, sae_dstaddrlen. A source address is bound
+// first; the interface index (IP_BOUND_IF) is advisory here. Data passed with the call (TCP fast open / resume on
+// read-write) is not sent: *len = 0 tells the caller none was written, and it writes it once connected.
+struct bsd_sa_endpoints {
+	unsigned int sae_srcif;
+	const void* sae_srcaddr;
+	unsigned int sae_srcaddrlen;
+	const void* sae_dstaddr;
+	unsigned int sae_dstaddrlen;
 };
 
-long sys_connectx(int fd, const void* endpoints_arg, unsigned int associd, unsigned int flags, const void* iov, unsigned int iovcnt, void* len, void* connid)
+long sys_connectx(int fd, const void* endpoints, unsigned int associd, unsigned int flags, const void* iov,
+		unsigned int iovcnt, unsigned long* len, unsigned int* connid)
 {
+	const struct bsd_sa_endpoints* ep = (const struct bsd_sa_endpoints*) endpoints;
+	long ret;
+
 	CANCELATION_POINT();
-
-	if (!endpoints_arg)
+	if (!ep || !ep->sae_dstaddr || !ep->sae_dstaddrlen)
 		return -EINVAL;
-
-	const struct darling_sa_endpoints* ep = (const struct darling_sa_endpoints*) endpoints_arg;
-	if (!ep->sae_dstaddr || ep->sae_dstaddrlen <= 0)
-		return -EINVAL;
-
-	if (ep->sae_srcaddr && ep->sae_srcaddrlen > 0)
+	if (len)
+		*len = 0;
+	if (ep->sae_srcaddr && ep->sae_srcaddrlen)
 	{
-		long bind_ret = sys_bind(fd, ep->sae_srcaddr, ep->sae_srcaddrlen);
-		if (bind_ret < 0 && bind_ret != -EINVAL)
-			return bind_ret;
+		ret = sys_bind(fd, ep->sae_srcaddr, ep->sae_srcaddrlen);
+		if (ret < 0)
+			return ret;
 	}
-
-	long ret = sys_connect_nocancel(fd, ep->sae_dstaddr, ep->sae_dstaddrlen);
-	if (ret < 0 && ret != -EINPROGRESS)
+	ret = sys_connect_nocancel(fd, ep->sae_dstaddr, ep->sae_dstaddrlen);
+	if (ret < 0)
 		return ret;
-
-	if (iov && iovcnt > 0)
-	{
-		// While the connection is still being established nothing can be
-		// sent yet, and the number of bytes sent is reported as 0.
-		long bytes = (ret == -EINPROGRESS) ? 0 : sys_writev(fd, iov, iovcnt);
-		if (len)
-		{
-			*((__SIZE_TYPE__*) len) = (bytes > 0) ? bytes : 0;
-		}
-	}
-	else if (len)
-	{
-		*((__SIZE_TYPE__*) len) = 0;
-	}
-
 	if (connid)
-	{
-		*((unsigned int*) connid) = 1;
-	}
-
-	return ret;
+		*connid = 1;
+	return 0;
 }
 
+// disconnectx (BSD 448), upstream Darling's: a stream connection is shut down, a datagram socket drops its peer
 long sys_disconnectx(int fd, unsigned int associd, unsigned int connid)
 {
 	int type = 0, typelen = sizeof(type);

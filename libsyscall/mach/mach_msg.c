@@ -200,6 +200,9 @@ mach_msg_size_t rcv_scatter_size;
 }
 
 
+/* x86Sim: mach_msg2_internal is darling/src/libsystem_kernel/simcompat/simcompat.c's, which zero-fills an auxiliary
+ * receive vector instead of failing it (libdispatch on tvOS / watchOS 27 receives with message + aux vectors). */
+#if 0
 /*
  *	Routine:	mach_msg2_internal
  *	Purpose:
@@ -367,6 +370,7 @@ mach_msg2_internal(
 	return mach_msg_overwrite(rcv_buf, option, 0, rcv_size, rcv_name, timeout32,
 	           (option & MACH_RCV_SYNC_WAIT) ? remote : MACH_PORT_NULL, rcv_buf, 0);
 }
+#endif /* x86Sim */
 
 mach_msg_return_t
 mach_msg_send(mach_msg_header_t *msg)

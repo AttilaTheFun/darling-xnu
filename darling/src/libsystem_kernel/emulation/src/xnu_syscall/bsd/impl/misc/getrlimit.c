@@ -1,5 +1,6 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/getrlimit.h>
 
+#include <stddef.h>
 #include <sys/errno.h>
 #include <stddef.h>
 
@@ -32,6 +33,7 @@ long sys_getrlimit(unsigned int which, struct xnu_rlimit* rlp)
 
 	rlp->rlim_cur = rlim_linux_to_bsd(rlp->rlim_cur);
 	rlp->rlim_max = rlim_linux_to_bsd(rlp->rlim_max);
+
 
 	return ret;
 }

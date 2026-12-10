@@ -1,4 +1,5 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatfs.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
 
 #include <stddef.h>
 #include <sys/fcntl.h>
@@ -12,8 +13,6 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/readlink.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
-#include <darling/emulation/xnu_syscall/bsd/helper/stat/guest_mount.h>
-#include <darling/emulation/xnu_syscall/bsd/helper/stat/linux_statfs.h>
 
 extern char *strtok_r(char *str, const char *delim, char **saveptr);
 extern __SIZE_TYPE__ strlcpy(char* dst, const char* src, __SIZE_TYPE__ size);
@@ -23,7 +22,7 @@ extern int sprintf(char *str, const char *format, ...);
 
 long sys_fstatfs(int fd, struct bsd_statfs* buf)
 {
-	// the legacy structure (every architecture has one, with the long fields of its own width)
+	// the legacy structure (as sys_statfs)
 	struct bsd_statfs64 wide;
 	long ret = sys_fstatfs64(fd, &wide);
 
@@ -37,22 +36,49 @@ long sys_fstatfs64(int fd, struct bsd_statfs64* buf)
 {
 	int ret;
 	struct linux_statfs64 lbuf;
-	char proc[32];
-	char path[1024];
+	struct linux_stat lst;
+	char procpath[64];
+	char path[4096];
 
-	ret = linux_statfs_fd(fd, &lbuf);
+#ifdef __NR_fstatfs64
+	ret = LINUX_SYSCALL3(__NR_fstatfs64, fd, sizeof(lbuf), &lbuf);
+#else
+	ret = LINUX_SYSCALL2(__NR_fstatfs, fd, &lbuf);
+#endif
 
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
 	statfs_linux_to_bsd64(&lbuf, buf);
+	buf->f_iosize = 512;
 
-	// the mount table holds host paths, so look the descriptor up by its host path
-	__simple_sprintf(proc, "/proc/self/fd/%d", fd);
-	ret = LINUX_SYSCALL4(__NR_readlinkat, -100, proc, path, sizeof(path) - 1);
+	// x86Sim: f_fsid = { st_dev, 0 } as in statfs (matches getattrlist's ATTR_CMN_FSID).
+	if (LINUX_SYSCALL(__NR_fstat, fd, &lst) == 0)
+		buf->f_fsid = (unsigned int) lst.st_dev;
+	else
+		lst.st_dev = 0;
+
+	// x86Sim: match the mount table against the Linux path of the fd (fdpath() returns the
+	// prefix view, which never matched mounts outside the prefix), then report the mount
+	// point in the prefix view (statfs_fill_mount_info).
+	sprintf(procpath, "/proc/self/fd/%d", fd);
+#ifdef __NR_readlink
+	ret = LINUX_SYSCALL(__NR_readlink, procpath, path, sizeof(path) - 1);
+#else
+	ret = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, procpath, path, sizeof(path) - 1);
+#endif
 	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-	path[ret] = '\0';
+		path[0] = 0;
+	else
+		path[ret] = 0;
 
-	return guest_mount_describe(path, buf);
+	if (path[0] == '/')
+		statfs_fill_mount_info(path, lst.st_dev, buf);
+	else
+	{
+		buf->f_mntonname[0] = 0;
+		buf->f_fstypename[0] = 0;
+		buf->f_mntfromname[0] = 0;
+	}
+	return 0;
 }

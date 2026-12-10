@@ -4,10 +4,11 @@
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
-#include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/network/sendmsg.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/route.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 
 static long sys_writev_common(int fd, struct iovec* iovp, unsigned int len, bool cancelable);
 
@@ -25,21 +26,25 @@ long sys_writev_nocancel(int fd, struct iovec* iovp, unsigned int len)
 static long sys_writev_common(int fd, struct iovec* iovp, unsigned int len, bool cancelable)
 {
 	int ret;
+	long route_ret;
 
-	if (nosigpipe_get(fd))
-	{
-		// See sys_write_common(). sendmsg() limits the vector to IOV_MAX
-		// entries with EMSGSIZE where writev() fails with EINVAL.
-		struct bsd_msghdr msg = { .msg_iov = iovp, .msg_iovlen = len };
-		long sent = cancelable ? sys_sendmsg(fd, &msg, 0) : sys_sendmsg_nocancel(fd, &msg, 0);
-		if (sent != -ENOTSOCK)
-			return sent;
-		nosigpipe_close(fd);
+	if (ROUTE_SOCKET_ACTIVE() && route_socket_writev(fd, iovp, len, 0, EINVAL, &route_ret))
+		return route_ret;
+
+	// a socket with SO_NOSIGPIPE (nosigpipe.h); an iovec count writev() refuses is left to it
+	if (NOSIGPIPE_ACTIVE() && len <= 1024 /* UIO_MAXIOV */) {
+		long sent;
+		if (socket_nosigpipe_write(fd, iovp, len, &sent))
+			return sent < 0 ? socket_send_failed(fd, sent, 0, 0) : sent;
 	}
 
 	ret = LINUX_SYSCALL_C(cancelable, __NR_writev, fd, iovp, len);
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
+	if (ret < 0) {
+		// Linux raised SIGPIPE itself for its own EPIPE; a socket error made EPIPE gets XNU's (sostate.h)
+		int linux_raised = ret == -LINUX_EPIPE;
+		ret = errno_linux_to_bsd(ret);
+		return socket_send_failed(fd, ret, 0, linux_raised);
+	}
 
 	return ret;
 }

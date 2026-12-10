@@ -1,3 +1,4 @@
+#include <darling/emulation/xnu_syscall/bsd/impl/psynch/ulock_wait.h> // x86Sim
 #include <darling/emulation/xnu_syscall/bsd/impl/process/fork.h>
 
 #include <_libkernel_init.h>
@@ -12,10 +13,13 @@
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/other/mach/lkm.h>
+#include <darling/emulation/other/mach/foreign_hook.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/common/guarded/table.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/aio/aio.h> // x86Sim
 #include <darling/emulation/common/tsd.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.h>
@@ -25,6 +29,36 @@
 #include <darlingserver/rpc.h>
 
 extern _libkernel_functions_t _libkernel_functions;
+
+// x86Sim (2026-11-13): libkqueue's child reset (libkqueue common/kqueue.c). Darling's libSystem.B (its libkqueue)
+// overrides this weak default; the simulator's libkqueue_sim is reached by its foreign hook. Both are called first
+// in the child, before guard_table_postfork_child closes descriptors (close() -> kqueue_closed_fd takes their locks).
+__attribute__((weak))
+__attribute__((visibility("default")))
+void kqueue_atfork_child_reset(void)
+{
+}
+
+// the simulator's hook is looked up in the parent (a dlsym through the guest's dyld takes its locks: not in the child)
+static void (*sim_kqueue_child_reset)(void);
+static int sim_kqueue_child_reset_resolved;
+
+static void kqueue_child_reset_resolve(void)
+{
+#ifndef VARIANT_DYLD
+	if (!sim_kqueue_child_reset_resolved) {
+		sim_kqueue_child_reset = (void (*)(void)) darling_foreign_hook("__darling_sim_kqueue_atfork_child");
+		sim_kqueue_child_reset_resolved = 1;
+	}
+#endif
+}
+
+static void kqueue_child_reset_all(void)
+{
+	kqueue_atfork_child_reset();
+	if (sim_kqueue_child_reset)
+		sim_kqueue_child_reset();
+}
 
 #if defined(__x86_64__) || defined(__i386__)
 // The ___fork stub reserves stack space of its own before it enters
@@ -36,17 +70,19 @@ long sys_fork(void)
 {
 	int ret;
 	int wdfd = get_perthread_wd();
+	kqueue_child_reset_resolve();
 	unsigned long long psynch_sigmask;
 
 	psynch_inproc_prefork(&psynch_sigmask);
 
-	// Fork through the host libc rather than with a raw syscall. Its fork()
-	// runs the atfork handlers of host libraries, takes the host allocator's
-	// locks so that the child does not inherit them held by threads that no
-	// longer exist, and updates the thread state the host libc keeps (such as
-	// the cached thread ID). The child code below and the RPC socket refresh
-	// in the loader both use the host allocator.
-	ret = native_fork();
+	// x86Sim: the raw syscall, not upstream's native_fork() (the host libc's fork()): glibc's fork() needs glibc's
+	// thread pointer, which Darling threads do not keep (Darling hung at boot with it). mldr's own locks are reset in
+	// the child instead (__darling_elf_postfork_child below).
+#ifdef SYS_fork
+	ret = LINUX_SYSCALL(__NR_fork);
+#else
+	ret = LINUX_SYSCALL(__NR_clone, LINUX_SIGCHLD, 0);
+#endif
 	if (ret != 0)
 		psynch_inproc_postfork_parent(&psynch_sigmask);
 
@@ -58,13 +94,21 @@ long sys_fork(void)
 		psynch_inproc_postfork_child(&psynch_sigmask);
 		mach_sq_postfork_child();
 
+		// x86Sim (2026-11-13): mldr's locks first (elfcalls.h postfork_child): the guard table below closes the
+		// parent's descriptors through mldr's socket bitmap, whose lock another thread may have held at the fork
+		__darling_elf_postfork_child();
+		kqueue_child_reset_all();
+
 		// the old RPC FD will be closed in `guard_table_postfork_child`;
 		// we don't need to close it ourselves.
 		// that should also take care of closing descriptors for any other threads.
 		guard_table_postfork_child();
+		// x86Sim: willi/darling-xnu#7/#8: PF_ROUTE answering ends, held socket errors, SO_NOSIGPIPE flags and their locks
+		socket_tables_atfork_child();
+		ulock_atfork_child(); // x86Sim: no waiters in the child
 		nofile_limit_postfork_child();
 		bpf_device_postfork_child();
-		workq_postfork_child();
+		aio_postfork_child(); // x86Sim
 
 		// create a new dserver RPC socket
 		__dserver_per_thread_socket_refresh();

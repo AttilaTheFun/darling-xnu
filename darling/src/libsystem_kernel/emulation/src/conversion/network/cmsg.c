@@ -297,7 +297,7 @@ static void close_fds(const unsigned char* data, size_t from, size_t count)
 	{
 		int fd;
 		memcpy(&fd, data + i * sizeof(int), sizeof(int));
-		nosigpipe_close(fd);
+		socket_nosigpipe_close(fd);
 		LINUX_SYSCALL1(__NR_close, fd);
 	}
 }

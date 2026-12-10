@@ -63,7 +63,8 @@ enum
 	BSD_SO_RCVTIMEO,
 	BSD_SO_ERROR,
 	BSD_SO_TYPE,
-	BSD_SO_NOSIGPIPE = 0x1022,
+	BSD_SO_NREAD = 0x1020,
+	BSD_SO_NOSIGNAL = 0x1022, // XNU's SO_NOSIGPIPE
 	BSD_SO_LINGER_SEC = 0x1080,
 };
 
@@ -112,6 +113,10 @@ enum
 	BSD_IP_TTL,
 	BSD_IP_RECVOPTS,
 	BSD_IP_RECVRETOPTS,
+	// x86Sim: XNU's IP_RECVDSTADDR (7, netinet/in.h) was missing, so IP_RETOPTS and every option after it (the multicast
+	// ones: IF 9, TTL 10, LOOP 11, ADD_MEMBERSHIP 12, DROP_MEMBERSHIP 13) were numbered one too low: a program's
+	// IP_MULTICAST_LOOP became Linux's IP_ADD_MEMBERSHIP (EINVAL), IP_ADD_MEMBERSHIP became IP_DROP_MEMBERSHIP, ...
+	BSD_IP_RECVDSTADDR,
 	BSD_IP_RETOPTS,
 	BSD_IP_MULTICAST_IF,
 	BSD_IP_MULTICAST_TTL,
@@ -119,6 +124,7 @@ enum
 	BSD_IP_ADD_MEMBERSHIP,
 	BSD_IP_DROP_MEMBERSHIP,
 	BSD_IP_RECVTTL = 24,
+	BSD_IP_PKTINFO = 26, // also IP_RECVPKTINFO
 	BSD_IP_RECVPKTINFO = 26,
 	BSD_IP_RECVTOS = 27,
 };
@@ -141,7 +147,9 @@ enum
 	LINUX_IPV6_LEAVE_GROUP,
 	LINUX_IPV6_V6ONLY = 26,
 	LINUX_IPV6_RECVPKTINFO = 49,
+	LINUX_IPV6_PKTINFO = 50,
 	LINUX_IPV6_RECVHOPLIMIT = 51,
+	LINUX_IPV6_HOPLIMIT = 52,
 	LINUX_IPV6_RECVTCLASS = 66,
 	LINUX_IPV6_TCLASS = 67,
 };
@@ -161,9 +169,12 @@ enum
 	BSD_IPV6_2292DSTOPTS,
 	BSD_IPV6_2292RTHDR,
 	BSD_IPV6_V6ONLY = 27,
+	// RFC 3542 (XNU's netinet6/in6.h)
 	BSD_IPV6_RECVTCLASS = 35,
 	BSD_IPV6_TCLASS = 36,
 	BSD_IPV6_RECVHOPLIMIT = 37,
+	BSD_IPV6_PKTINFO = 46,
+	BSD_IPV6_HOPLIMIT = 47,
 	BSD_IPV6_RECVPKTINFO = 61,
 };
 
@@ -174,5 +185,9 @@ struct xnu_linger
 };
 
 int sockopt_bsd_to_linux(int* level, int* optname, void** optval, void* optbuf);
+// x86Sim: control message types (ancillary data of recvmsg / sendmsg) for IPPROTO_IP / IPPROTO_IPV6, whose numbers
+// differ between XNU and Linux; levels are XNU's (the same numbers on both for these two)
+int cmsg_type_linux_to_bsd(int level, int type);
+int cmsg_type_bsd_to_linux(int level, int type);
 
 #endif // DARLING_CONVERSION_NETWORK_GETSOCKOPT

@@ -8,6 +8,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/socket.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 
 extern void *memcpy(void *dest, const void *src, __SIZE_TYPE__ n);
@@ -32,8 +33,8 @@ static long sys_recvfrom_common(int fd, void* buf, unsigned long len,
 		int flags, void* from, int* socklen, bool cancelable)
 {
 	int ret, linux_flags;
+	int cap = socklen ? *socklen : 0;
 	struct sockaddr_fixup* fixed;
-	int capacity = (from != NULL && socklen != NULL) ? *socklen : 0;
 
 	linux_flags = msgflags_bsd_to_linux(flags);
 
@@ -49,9 +50,13 @@ static long sys_recvfrom_common(int fd, void* buf, unsigned long len,
 	else if (from != NULL)
 	{
 		fixed = (struct sockaddr_fixup*) from;
-		if ((*socklen = sockaddr_fixup_from_linux(fixed, from, *socklen, capacity)) < 0)
+		if ((*socklen = sockaddr_fixup_from_linux(fixed, from, *socklen, cap)) < 0)
 			ret = *socklen;
 	}
+
+	// the error XNU's soreceive() would return (sostate.h)
+	if (ret <= 0 && SOCKET_RECV_HOOKED(ret))
+		ret = socket_error_read(fd, ret, flags & BSD_MSG_PEEK, 1);
 
 	return ret;
 }

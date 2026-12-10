@@ -12,9 +12,12 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
+#include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
@@ -41,8 +44,6 @@ int oflags_linux_to_bsd(int flags);
 
 extern int sprintf(char *str, const char *format, ...);
 long sys_readlink(const char* path, char* buf, unsigned long bsize);
-
-extern void kqueue_dup(int oldfd, int newfd);
 
 static short int flock_type_linux_to_bsd(short int linux) {
 	switch (linux) {
@@ -75,15 +76,77 @@ static int cmd_bsd_to_linux(int bsd) {
 		case F_SETLKW: return LINUX_F_SETLKW;
 		case F_GETLK:  return LINUX_F_GETLK;
 		case F_DUPFD_CLOEXEC: return LINUX_F_DUPFD_CLOEXEC;
+		// x86Sim: open file description locks. Apple's SQLite probes F_OFD_GETLK to pick its
+		// locking style; EINVAL made it fall back to dot-file locking (a <db>.lock directory),
+		// which goes stale when a process dies and then reports "database is locked" forever.
+		case 90: return 37; // F_OFD_SETLK  -> LINUX_F_OFD_SETLK
+		case 91: return 38; // F_OFD_SETLKW -> LINUX_F_OFD_SETLKW
+		case 92: return 36; // F_OFD_GETLK  -> LINUX_F_OFD_GETLK
 		default:       return -1;
 	};
 };
+
+// x86Sim: F_SETLKWTIMEOUT (10) / F_OFD_SETLKWTIMEOUT (93): F_SETLKW / F_OFD_SETLKW that give up
+// with ETIMEDOUT after a timeout (XNU lf_setlock). Linux has no timed locks: retry the
+// non-blocking F_SETLK / F_OFD_SETLK until the lock is granted or the timeout passes.
+// Apple's SQLite uses these whenever a busy timeout is set (unixFileLock, for the database
+// and -shm locks); the EINVAL we returned became SQLITE_BUSY ("database is locked") at once,
+// without any lock contention (SpringBoard: applicationState.db, ATX stores -> _exit(3)).
+struct bsd_flocktimeout {
+	struct bsd_flock fl;
+	struct { long tv_sec; long tv_nsec; } timeout;
+};
+
+static long fcntl_lock_timeout(int fd, int cmd, struct bsd_flocktimeout* ft)
+{
+	struct linux_flock lf;
+	struct { long tv_sec; long tv_nsec; } now, end, nap;
+	int linux_cmd = (cmd == 93) ? 37 /* LINUX_F_OFD_SETLK */ : LINUX_F_SETLK;
+	long ret, wait_ns = 1000000;
+
+	lf.l_type = flock_type_bsd_to_linux(ft->fl.l_type);
+	lf.l_whence = ft->fl.l_whence;
+	lf.l_start = ft->fl.l_start;
+	lf.l_len = ft->fl.l_len;
+	lf.l_pid = 0;
+
+	LINUX_SYSCALL(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, &end);
+	end.tv_sec += ft->timeout.tv_sec;
+	end.tv_nsec += ft->timeout.tv_nsec;
+	while (end.tv_nsec >= 1000000000) { end.tv_sec++; end.tv_nsec -= 1000000000; }
+
+	for (;;)
+	{
+#ifdef __NR_fcntl64
+		ret = LINUX_SYSCALL(__NR_fcntl64, fd, linux_cmd, &lf);
+#else
+		ret = LINUX_SYSCALL(__NR_fcntl, fd, linux_cmd, &lf);
+#endif
+		if (ret >= 0)
+			return ret;
+		if (ret != -LINUX_EAGAIN && ret != -LINUX_EACCES)
+			return errno_linux_to_bsd(ret);
+
+		LINUX_SYSCALL(__NR_clock_gettime, 1, &now);
+		long left = (end.tv_sec - now.tv_sec) * 1000000000L + (end.tv_nsec - now.tv_nsec);
+		if (left <= 0)
+			return -ETIMEDOUT;
+
+		if (wait_ns > left)
+			wait_ns = left;
+		nap.tv_sec = wait_ns / 1000000000L;
+		nap.tv_nsec = wait_ns % 1000000000L;
+		LINUX_SYSCALL(__NR_nanosleep, &nap, 0);
+		if (wait_ns < 10000000)
+			wait_ns *= 2;
+	}
+}
 
 // F_ADDFILESIGS, F_ADDFILESIGS_RETURN: darlingserver reads the signature of
 // the Mach-O image at `fs_file_start` itself. Only a policy that enforces
 // code signing refuses an image whose signature is not valid; otherwise
 // nothing is refused, and an image without a valid signature covers nothing.
-static long add_file_signatures(int fd, int cmd, fsignatures_t* signatures)
+__attribute__((unused)) static long add_file_signatures(int fd, int cmd, fsignatures_t* signatures)
 {
 	uint32_t status = 0, flags = 0, page_size_log2 = 0;
 	uint64_t code_limit = 0;
@@ -277,13 +340,26 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 
 	switch (cmd)
 	{
-		case F_ADDFILESIGS:
-		case F_ADDFILESIGS_RETURN:
-			return add_file_signatures(fd, cmd, (fsignatures_t*)arg);
+		// x86Sim: F_ADDFILESIGS / F_ADDFILESIGS_RETURN are answered below without asking darlingserver (upstream's
+		// add_file_signatures() verifies every image dyld registers, an RPC and a signature parse per image load)
 		case F_CHECK_LV:
 			return check_library_validation(fd, (fchecklv_t*)arg);
 		case DC_F_SNAPSHOT_IMAGE:
 			return snapshot_image(fd);
+		case 10: // x86Sim: F_SETLKWTIMEOUT
+		case 93: // x86Sim: F_OFD_SETLKWTIMEOUT
+			return fcntl_lock_timeout(fd, cmd, (struct bsd_flocktimeout*) arg);
+		// No code signing enforcement: accept signature registration (dyld_sim needs F_ADDFILESIGS_FOR_DYLD_SIM)
+		case F_ADDFILESIGS:
+		case F_ADDFILESIGS_RETURN:
+		case F_ADDFILESIGS_FOR_DYLD_SIM:
+		{
+			// Like XNU, report the end of the signed range in fs_file_start;
+			// claim everything up to the signature blob itself is covered
+			fsignatures_t* sigs = (fsignatures_t*) arg;
+			sigs->fs_file_start += (off_t)(uintptr_t) sigs->fs_blob_start;
+			return 0;
+		}
 		case F_SETFD:
 			if (arg & ~FD_CLOEXEC)
 				return -EINVAL;
@@ -307,16 +383,92 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 		}
 		case F_SETLK:
 		case F_SETLKW:
-		case F_GETLK: {
+		case F_GETLK:
+		case 90: case 91: case 92: { // x86Sim: F_OFD_SETLK/SETLKW/GETLK
 			struct bsd_flock* bsd_struct = arg;
 			struct linux_flock* linux_struct = __builtin_alloca(sizeof(struct linux_flock));
 			linux_struct->l_type = flock_type_bsd_to_linux(bsd_struct->l_type);
 			linux_struct->l_whence = bsd_struct->l_whence;
 			linux_struct->l_start = bsd_struct->l_start;
 			linux_struct->l_len = bsd_struct->l_len;
-			linux_struct->l_pid = bsd_struct->l_pid;
+			// x86Sim: Linux rejects OFD lock requests with a nonzero l_pid
+			linux_struct->l_pid = (cmd >= 90) ? 0 : bsd_struct->l_pid;
 			arg = linux_struct;
 		} break;
+		// x86Sim (Speed 27): F_PREALLOCATE (struct fstore): reserve space without changing the file's size, as
+		// Linux's fallocate(FALLOC_FL_KEEP_SIZE). It was EINVAL: Core ML's BNNS graph compiler ("failed to preallocate
+		// file") failed, so Spotlight's query parser couldn't load its model in time and Spotlight crashed on typing.
+		// A file system without fallocate gets XNU's answer for space it doesn't have to reserve: all of it.
+		case 42: {
+			struct bsd_fstore {
+				unsigned int fst_flags;
+				int fst_posmode;
+				long long fst_offset;
+				long long fst_length;
+				long long fst_bytesalloc;
+			}* fst = (struct bsd_fstore*) arg;
+			long long off;
+			if (fst == NULL || fst->fst_length < 0)
+				return -EINVAL;
+			fst->fst_bytesalloc = 0;
+			if (fst->fst_posmode == 3) { // F_PEOFPOSMODE: from the end of the file
+				long long end = LINUX_SYSCALL(__NR_lseek, fd, 0, 2 /* SEEK_END */);
+				if (end < 0)
+					return errno_linux_to_bsd(end);
+				off = end + fst->fst_offset;
+			} else if (fst->fst_posmode == 4) { // F_VOLPOSMODE
+				off = fst->fst_offset;
+			} else {
+				return -EINVAL;
+			}
+			if (off < 0)
+				return -EINVAL;
+			if (fst->fst_length == 0)
+				return 0;
+			ret = LINUX_SYSCALL(__NR_fallocate, fd, 1 /* FALLOC_FL_KEEP_SIZE */, off, fst->fst_length);
+			if (ret < 0 && ret != -LINUX_EOPNOTSUPP && ret != -LINUX_ENOSYS)
+				return errno_linux_to_bsd(ret);
+			fst->fst_bytesalloc = fst->fst_length;
+			return 0;
+		}
+		// x86Sim (Speed 27): read-ahead and caching hints (XNU: per-file flags): Linux's page cache advice
+		case 45: // F_RDAHEAD
+			LINUX_SYSCALL(__NR_fadvise64, fd, 0, 0, arg ? 2 /* POSIX_FADV_SEQUENTIAL */ : 0 /* NORMAL */);
+			return 0;
+		case 44: { // F_RDADVISE (struct radvisory: offset, count): read the range ahead
+			struct { long long ra_offset; int ra_count; }* ra = (void*) arg;
+			if (ra == NULL || ra->ra_offset < 0 || ra->ra_count < 0)
+				return -EINVAL;
+			LINUX_SYSCALL(__NR_fadvise64, fd, ra->ra_offset, ra->ra_count, 3 /* POSIX_FADV_WILLNEED */);
+			return 0;
+		}
+		// F_SETCONFINED / F_GETCONFINED (95, 96): a confined descriptor may not be sent to another process (SQLite
+		// sets it on its database files). Nothing sends descriptors behind a program's back here: accepted, never set.
+		case 95:
+			return 0;
+		case 96:
+			return 0;
+		// x86Sim: F_SINGLE_WRITER (76): a hint for the I/O throttle that one process writes the file. Spotlight's
+		// journal (searchd) sets it and took the EINVAL as a failed journal write ("TOC update FAILED err=22").
+		case 76:
+			return 0;
+		// F_BARRIERFSYNC: the writes before it reach the disk before those after: fdatasync gives at least that
+		case 85:
+			ret = LINUX_SYSCALL1(__NR_fdatasync, fd);
+			return ret < 0 ? errno_linux_to_bsd(ret) : 0;
+		// F_PUNCHHOLE (struct fpunchhole: flags, reserved, offset, length): deallocate, keeping the size
+		case 99: {
+			struct { unsigned int fp_flags; unsigned int reserved; long long fp_offset; long long fp_length; }* ph = (void*) arg;
+			if (ph == NULL || ph->fp_flags != 0 || ph->fp_offset < 0 || ph->fp_length < 0)
+				return -EINVAL;
+			ret = LINUX_SYSCALL(__NR_fallocate, fd, 3 /* FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE */,
+				ph->fp_offset, ph->fp_length);
+			return ret < 0 ? errno_linux_to_bsd(ret) : 0;
+		}
+		// F_GETPATH_NOFIRMLINK: there are no firmlinks here
+		case 102:
+			ret = fdpath(fd, arg, MAXPATHLEN);
+			return ret < 0 ? errno_linux_to_bsd(ret) : 0;
 		case F_FULLFSYNC: {
 			ret = LINUX_SYSCALL1(__NR_fsync, fd);
 			if (ret < 0)
@@ -335,6 +487,9 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 #endif
 			if (ret < 0)
 				return errno_linux_to_bsd(ret);
+			// x86Sim: drop what is cached so far
+			if (arg)
+				LINUX_SYSCALL(__NR_fadvise64, fd, 0, 0, 4 /* POSIX_FADV_DONTNEED */);
 			return 0;
 		}
 		case F_GETPROTECTIONCLASS:
@@ -364,7 +519,8 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 			break;
 		case F_SETLK:
 		case F_SETLKW:
-		case F_GETLK: {
+		case F_GETLK:
+		case 90: case 91: case 92: { // x86Sim: F_OFD_SETLK/SETLKW/GETLK
 			struct bsd_flock* bsd_struct = original_arg;
 			struct linux_flock* linux_struct = arg;
 			bsd_struct->l_type = flock_type_linux_to_bsd(linux_struct->l_type);
@@ -379,7 +535,7 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 			if (ret >= 0) {
 				kqueue_dup(fd, ret);
 				bpf_device_dup(fd, ret);
-				nosigpipe_dup(fd, ret);
+				socket_tables_dup(fd, ret); // x86Sim
 			}
 			break;
 	}

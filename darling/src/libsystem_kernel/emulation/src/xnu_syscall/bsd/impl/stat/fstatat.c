@@ -3,6 +3,7 @@
 #include <sys/errno.h>
 
 #include <darling/emulation/conversion/stat/common.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h> // x86Sim
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/common_at.h>
@@ -22,7 +23,7 @@ long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
 		return -EFAULT;
 
 	struct vchroot_expand_args vc;
-	vc.flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+	vc.flags = (flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW;
 	vc.dfd = atfd(fd);
 
 	strcpy(vc.path, path);
@@ -58,7 +59,7 @@ long sys_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
 		return -EFAULT;
 
 	struct vchroot_expand_args vc;
-	vc.flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+	vc.flags = (flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW;
 	vc.dfd = atfd(fd);
 
 	strcpy(vc.path, path);
@@ -80,6 +81,8 @@ long sys_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
 		return errno_linux_to_bsd(ret);
 
 	stat_linux_to_bsd64(&lstat, stat);
+	if ((lstat.st_mode & 0170000) != 0120000) // x86Sim: chflags flags (none on symlinks)
+		stat_set_flags64(stat, x86sim_bsdflags_get_at(vc.dfd, vc.path, linux_flags & LINUX_AT_SYMLINK_NOFOLLOW));
 
 	return 0;
 }

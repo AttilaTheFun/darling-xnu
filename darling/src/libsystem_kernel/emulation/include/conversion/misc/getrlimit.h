@@ -50,6 +50,7 @@ enum {
 
 unsigned int rlimit_bsd_to_linux(unsigned int which);
 
+// A Linux limit Darwin can't represent (above 2^63 - 1, i.e. RLIM_INFINITY) is reported as RLIM_INFINITY.
 static inline unsigned long long rlim_linux_to_bsd(unsigned long long value)
 {
 	return value > XNU_RLIM_INFINITY ? XNU_RLIM_INFINITY : value;

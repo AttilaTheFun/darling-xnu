@@ -3,9 +3,8 @@
 #include <sys/errno.h>
 #include <stddef.h>
 #include <sys/queue.h>
-#include <libsimple/lock.h>
+#include <os/lock.h>
 #include <pthread/tsd_private.h>
-#include <darling/emulation/common/tsd.h>
 
 #define __PTHREAD_EXPOSE_INTERNALS__ 1
 #include <pthread/priority_private.h>
@@ -27,59 +26,17 @@
 
 // much easier to include than libpthread's `internal.h`
 #include <darling/mldr/elfcalls/dthreads.h>
+#include <darling/emulation/common/tsd.h>
 
-/*
- * Workqueue thread requests.
- *
- * libdispatch asks for worker threads with WQOPS_QUEUE_REQTHREADS (count in
- * `affinity`, pthread priority in `prio`) and never retries a request, so a
- * request must neither be dropped nor make the requesting thread wait for a
- * worker to become free: on macOS the kernel queues it and services it later.
- * Here every request is recorded as pending and then handed to an idle
- * (parked) worker or to a newly created one as far as the limits allow. What
- * cannot be serviced yet stays pending until a worker returns.
- *
- * Limits: constrained (non-overcommit) requests are serviced by at most
- * WQ_MAX_CONSTRAINED workers at a time. Overcommit requests and kevent
- * deliveries are not held back by that limit (a serial queue or an event must
- * get a thread even if every constrained worker is blocked), only by
- * WQ_MAX_THREADS running workers overall, the value macOS reports as
- * kern.wq_max_threads.
- *
- * Invariants, all protected by workq_lock:
- * - wq_running counts workers that have been given a request and have not
- *   returned it yet (including threads still being created for one);
- *   wq_running_constrained counts those whose request is constrained.
- *   They are incremented when a request is taken (take_request_locked) and
- *   decremented when the worker returns (WQOPS_THREAD_RETURN) or its thread
- *   could not be created.
- * - A worker on the parked list has no request. A waker removes it from the
- *   list, stores the request in its parked_thread record and then sets
- *   `state`; the parked worker only reads the record after seeing `state`
- *   set, and takes the lock once more before it leaves (its record lives on
- *   its own stack, which it is about to reuse), so the waker is done with the
- *   record by then.
- * - A request is in exactly one place: counted in wq_pending, linked on the
- *   kevent list, or held by one worker.
- *
- * Each worker remembers the flags it was started with in the
- * __PTK_DARLING_WORKQ_FLAGS TSD slot (to know which limit it counts against
- * when it returns) and the kevent request it is servicing, if any, in
- * __PTK_DARLING_WORKQ_KEVENT (so WQOPS_THREAD_KEVENT_RETURN completes the
- * right one even with several deliveries in flight).
- */
-#define WQ_MAX_CONSTRAINED	64
-#define WQ_MAX_THREADS		512
-
-// Idle workers exit after this many seconds without work.
-#define WQ_PARK_TIMEOUT		15
-
+#define WQ_MAX_THREADS	64
+extern void wq_dbg_line(const char* what, long a, long b, long c); // x86Sim debug (kevent_qos.c)
 
 #define WQOPS_QUEUE_ADD 1
 #define WQOPS_QUEUE_REMOVE 2
 #define WQOPS_THREAD_RETURN 4
 #define WQOPS_THREAD_SETCONC  8
 #define WQOPS_THREAD_KEVENT_RETURN 0x40
+#define WQOPS_THREAD_WORKLOOP_RETURN 0x100
 #define WQOPS_QUEUE_NEWSPISUPP  0x10
 #define WQOPS_QUEUE_REQTHREADS  0x20
 #define WQOPS_QUEUE_REQTHREADS2    0x30
@@ -103,8 +60,33 @@
 #define WQ_FLAG_THREAD_TSD_BASE_SET  0x00200000
 #define WQ_FLAG_THREAD_WORKLOOP      0x00400000
 #define WQ_FLAG_THREAD_OUTSIDEQOS    0x00800000
+// x86Sim: Swift concurrency's cooperative pool (XNU: WQOPS_QUEUE_REQTHREADS2 asks for these)
+#define WQ_FLAG_THREAD_COOPERATIVE   0x01000000
+#ifndef _PTHREAD_PRIORITY_COOPERATIVE_FLAG
+#define _PTHREAD_PRIORITY_COOPERATIVE_FLAG 0x08000000u
+#endif
 
 #define WORKQ_EXIT_THREAD_NKEVENT (-1)
+
+static int workq_sem = WQ_MAX_THREADS; // max 64 threads in use
+// x86Sim: constrained (not overcommit / kevent / workloop / event manager) threads in use, see wq_spawn
+static int workq_constrained_sem = WQ_MAX_THREADS;
+static os_unfair_lock workq_parked_lock = OS_UNFAIR_LOCK_INIT;
+// static int workq_parked_threads = 0; // num spawned, but unused threads
+static int workq_parked[WQ_MAX_THREADS];
+static int workq_parked_prio[WQ_MAX_THREADS];
+
+TAILQ_HEAD(tailhead, parked_thread) workq_parked_head = TAILQ_HEAD_INITIALIZER(workq_parked_head);
+
+struct parked_thread
+{
+	int sem, flags;
+	struct wq_kevent_data* event;
+	TAILQ_ENTRY(parked_thread) entries;
+};
+
+static void list_add(struct parked_thread* head, struct parked_thread* item);
+static void list_remove(struct parked_thread* head, struct parked_thread* item);
 
 struct timespec
 {
@@ -112,35 +94,64 @@ struct timespec
 	long tv_nsec;
 };
 
-#ifndef VARIANT_DYLD
+// x86Sim: libsystem_kernel must not export os_unfair_lock_{lock,unlock}: its weak
+// stubs shadowed libsystem_platform's real locks for foreign libSystems (iOS simulator).
+// Use libsimple's lock here instead (same 32-bit, zero-initialised layout).
+#include <libsimple/lock.h>
+_Static_assert(sizeof(os_unfair_lock) == sizeof(libsimple_lock_t), "lock layout");
+static void darling_unfair_lock_lock(os_unfair_lock_t lock) { libsimple_lock_lock((libsimple_lock_t*) lock); }
+static void darling_unfair_lock_unlock(os_unfair_lock_t lock) { libsimple_lock_unlock((libsimple_lock_t*) lock); }
+#define os_unfair_lock_lock darling_unfair_lock_lock
+#define os_unfair_lock_unlock darling_unfair_lock_unlock
 
-struct parked_thread
-{
-	// 0 while parked; set to 1 (under workq_lock, after `flags` and `kevent`
-	// are filled in) when the thread is given a request. Futex word.
-	int state;
-	int flags;
-	struct wq_kevent_data* kevent;
-	TAILQ_ENTRY(parked_thread) entries;
-};
-
-static libsimple_lock_t workq_lock = LIBSIMPLE_LOCK_INITIALIZER;
-static TAILQ_HEAD(parked_head, parked_thread) workq_parked = TAILQ_HEAD_INITIALIZER(workq_parked);
-
-// Pending (not yet serviced) thread requests other than kevent deliveries,
-// counted per thread QoS (0-7) and overcommit bit: index qos * 2 + overcommit.
-#define WQ_BUCKETS 16
-static unsigned int wq_pending[WQ_BUCKETS];
-
-// Pending kevent deliveries, oldest first. Each wq_kevent_data belongs to a
-// thread blocked in kevent_qos() until its delivery has been returned.
-static struct wq_kevent_data* wq_kevent_head = NULL;
-static struct wq_kevent_data** wq_kevent_tail = &wq_kevent_head;
-
-static int wq_running = 0;
-static int wq_running_constrained = 0;
+//void* __attribute__((weak)) __attribute__((visibility("default"))) pthread_getspecific(unsigned long key) { return NULL; }
+//int __attribute__((weak)) __attribute__((visibility("default"))) pthread_setspecific(unsigned long key, const void* value) { return 1; }
 
 static int priority_to_class(int prio);
+
+// This is horrible, but it may work
+static struct wq_kevent_data* wq_event_pending = NULL;
+
+// x86Sim: kevent batches handed to workqueue threads, matched on return by the
+// events pointer (libpthread passes the same keventlist back). The single
+// wq_event_pending above gets overwritten by ordinary thread requests.
+static struct wq_kevent_data* wq_events_inflight[WQ_MAX_THREADS];
+static libsimple_lock_t wq_events_inflight_lock = LIBSIMPLE_LOCK_INITIALIZER;
+
+static void wq_event_inflight_add(struct wq_kevent_data* ev)
+{
+	int i;
+	libsimple_lock_lock(&wq_events_inflight_lock);
+	for (i = 0; i < WQ_MAX_THREADS; i++)
+	{
+		if (wq_events_inflight[i] == NULL)
+		{
+			wq_events_inflight[i] = ev;
+			break;
+		}
+	}
+	libsimple_lock_unlock(&wq_events_inflight_lock);
+}
+
+static struct wq_kevent_data* wq_event_inflight_take(const void* events)
+{
+	struct wq_kevent_data* ev = NULL;
+	int i;
+	libsimple_lock_lock(&wq_events_inflight_lock);
+	for (i = 0; i < WQ_MAX_THREADS; i++)
+	{
+		ev = wq_events_inflight[i];
+		if (ev != NULL && (ev->events == events || ((const char*) events >= (const char*) ev->events
+				&& (const char*) events < (const char*) (ev->events + ev->capacity))))
+		{
+			wq_events_inflight[i] = NULL;
+			break;
+		}
+		ev = NULL;
+	}
+	libsimple_lock_unlock(&wq_events_inflight_lock);
+	return ev;
+}
 
 static void rpc_guard(int fd) {
 	guard_entry_options_t options;
@@ -165,350 +176,363 @@ static int extract_wq_flags(int priority) {
 
 	flags = WQ_FLAG_THREAD_NEWSPI | qos | WQ_FLAG_THREAD_PRIO_QOS;
 
+	// Events for knotes registered at the event-manager priority go to the
+	// event manager thread (kevent workq, see kevent_qos.c)
+	if (priority & _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG) {
+		flags = WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_EVENT_MANAGER;
+	}
+
 	if (priority & _PTHREAD_PRIORITY_OVERCOMMIT_FLAG) {
 		flags |= WQ_FLAG_THREAD_OVERCOMMIT;
+	}
+
+	// x86Sim: a cooperative pool thread stays one when it is parked and reused
+	if (priority & _PTHREAD_PRIORITY_COOPERATIVE_FLAG) {
+		flags |= WQ_FLAG_THREAD_COOPERATIVE;
 	}
 
 	return flags;
 };
 
-static int bucket_of(int flags)
+#ifndef VARIANT_DYLD
+static bool wq_flags_constrained(uintptr_t flags)
 {
-	int qos = flags & WQ_FLAG_THREAD_PRIO_MASK;
-	if (qos > 7)
-		qos = 7;
-	return qos * 2 + ((flags & WQ_FLAG_THREAD_OVERCOMMIT) ? 1 : 0);
+	return !(flags & (WQ_FLAG_THREAD_OVERCOMMIT | WQ_FLAG_THREAD_KEVENT | WQ_FLAG_THREAD_WORKLOOP | WQ_FLAG_THREAD_EVENT_MANAGER));
 }
 
-static int flags_of_bucket(int bucket)
+static void wq_cap_init(void)
 {
-	return WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_PRIO_QOS | (bucket / 2)
-		| ((bucket & 1) ? WQ_FLAG_THREAD_OVERCOMMIT : 0);
+	extern bool darling_x86sim_arm64;
+	static int capped;
+	if (darling_x86sim_arm64 && !__atomic_exchange_n(&capped, 1, __ATOMIC_ACQ_REL))
+		__atomic_fetch_sub(&workq_constrained_sem, WQ_MAX_THREADS - 24, __ATOMIC_ACQ_REL);
 }
 
-static bool is_constrained(int flags)
+static int sem_trydown(int* sem)
 {
-	return !(flags & (WQ_FLAG_THREAD_OVERCOMMIT | WQ_FLAG_THREAD_KEVENT));
-}
-
-// What a worker is to do next.
-struct wq_assignment
-{
-	int flags;
-	struct wq_kevent_data* kevent;
-};
-
-// Takes the most urgent pending request that the limits allow to run now and
-// counts it as running. Kevent deliveries come first (their requester is
-// blocked waiting), then the highest QoS, overcommit before constrained at
-// the same QoS. Called with workq_lock held.
-static bool take_request_locked(struct wq_assignment* out)
-{
-	if (wq_running >= WQ_MAX_THREADS)
-		return false;
-
-	if (wq_kevent_head != NULL)
+	int v = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
+	while (v > 0)
 	{
-		struct wq_kevent_data* ev = wq_kevent_head;
-
-		wq_kevent_head = ev->next;
-		if (wq_kevent_head == NULL)
-			wq_kevent_tail = &wq_kevent_head;
-		ev->next = NULL;
-
-		out->flags = ev->flags;
-		out->kevent = ev;
-		wq_running++;
-		return true;
+		if (__atomic_compare_exchange_n(sem, &v, v - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			return 1;
 	}
-
-	for (int bucket = WQ_BUCKETS - 1; bucket >= 0; bucket--)
-	{
-		int flags;
-
-		if (wq_pending[bucket] == 0)
-			continue;
-
-		flags = flags_of_bucket(bucket);
-		if (is_constrained(flags) && wq_running_constrained >= WQ_MAX_CONSTRAINED)
-			continue;
-
-		wq_pending[bucket]--;
-		out->flags = flags;
-		out->kevent = NULL;
-		wq_running++;
-		if (is_constrained(flags))
-			wq_running_constrained++;
-		return true;
-	}
-
-	return false;
-}
-
-// Undoes take_request_locked() for a request no thread could be created for:
-// the request goes back to the front of its queue. Called with workq_lock held.
-static void untake_request_locked(const struct wq_assignment* a)
-{
-	wq_running--;
-	if (is_constrained(a->flags))
-		wq_running_constrained--;
-
-	if (a->kevent != NULL)
-	{
-		a->kevent->next = wq_kevent_head;
-		if (wq_kevent_head == NULL)
-			wq_kevent_tail = &a->kevent->next;
-		wq_kevent_head = a->kevent;
-	}
-	else
-		wq_pending[bucket_of(a->flags)]++;
-}
-
-// Entry point of a newly created workqueue thread. For a kevent delivery,
-// `item` is the wq_kevent_data; everything else gets no item.
-static void workq_thread_start(void* self, int thread_port, void* stackaddr,
-		void* item, int flags, int nevents)
-{
-	struct wq_kevent_data* ev = NULL;
-
-	if (flags & WQ_FLAG_THREAD_KEVENT)
-	{
-		ev = (struct wq_kevent_data*) item;
-		item = ev->events;
-		nevents = ev->nevents;
-	}
-
-	_pthread_setspecific_direct(__PTK_DARLING_WORKQ_FLAGS, (uintptr_t) (flags & ~WQ_FLAG_THREAD_TSD_BASE_SET));
-	_pthread_setspecific_direct(__PTK_DARLING_WORKQ_KEVENT, (uintptr_t) ev);
-
-	wqueue_entry_point_wrapper(self, thread_port, stackaddr, item, flags, nevents);
-}
-
-static bool create_worker(const struct wq_assignment* a)
-{
-	void* pth = __darling_thread_create(512*1024, pthread_obj_size, workq_thread_start, 0,
-			(uintptr_t) a->kevent, a->flags, 0, &callbacks, NULL);
-	return pth != NULL;
-}
-
-// Hands pending requests to parked workers or to new threads while the
-// limits allow. Called with workq_lock held; drops it around thread creation.
-static void service_requests_locked(void)
-{
-	struct wq_assignment a;
-
-	while (take_request_locked(&a))
-	{
-		struct parked_thread* t = TAILQ_FIRST(&workq_parked);
-
-		if (t != NULL)
-		{
-			TAILQ_REMOVE(&workq_parked, t, entries);
-			t->flags = a.flags;
-			t->kevent = a.kevent;
-			__atomic_store_n(&t->state, 1, __ATOMIC_RELEASE);
-			// Woken while the lock is held: the thread takes the lock before
-			// it leaves, so `t` stays valid until we are done with it.
-			LINUX_SYSCALL(__NR_futex, &t->state, FUTEX_WAKE, 1, NULL, NULL, 0);
-			continue;
-		}
-
-		libsimple_lock_unlock(&workq_lock);
-		bool created = create_worker(&a);
-		libsimple_lock_lock(&workq_lock);
-
-		if (!created)
-		{
-			// Give the slot back. The request stays pending and is serviced
-			// as soon as a worker returns or another request comes in.
-			untake_request_locked(&a);
-			break;
-		}
-	}
-}
-
-// Resets the workqueue in the child of fork(): only the forking thread exists
-// there, so nobody is parked and nothing else runs. Pending requests belonged
-// to the parent.
-void workq_postfork_child(void)
-{
-	int flags = (int) (uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WORKQ_FLAGS);
-
-	libsimple_lock_init(&workq_lock);
-	TAILQ_INIT(&workq_parked);
-	for (int i = 0; i < WQ_BUCKETS; i++)
-		wq_pending[i] = 0;
-	wq_kevent_head = NULL;
-	wq_kevent_tail = &wq_kevent_head;
-
-	// A worker that forked keeps running its request in the child and will
-	// return it there.
-	wq_running = (flags != 0) ? 1 : 0;
-	wq_running_constrained = (flags != 0 && is_constrained(flags)) ? 1 : 0;
-}
-
-static long queue_requests(int flags, int count, struct wq_kevent_data* ev)
-{
-	libsimple_lock_lock(&workq_lock);
-
-	if (ev != NULL)
-	{
-		ev->flags = flags | WQ_FLAG_THREAD_KEVENT;
-		ev->next = NULL;
-		*wq_kevent_tail = ev;
-		wq_kevent_tail = &ev->next;
-	}
-	else
-	{
-		unsigned int* pending = &wq_pending[bucket_of(flags)];
-
-		if (*pending > ~0u - (unsigned int) count)
-			*pending = ~0u;
-		else
-			*pending += count;
-	}
-
-	service_requests_locked();
-	libsimple_lock_unlock(&workq_lock);
 	return 0;
 }
 
-// Completes the kevent delivery the calling worker was servicing, if any.
-static void complete_kevent(struct kevent_qos_s* keventlist, int nkevents)
+static void wq_start_one(int flags, struct wq_kevent_data* wq_event);
+
+// x86Sim (Speed 17): on arm64 a constrained request made while the capped constrained pool is full is queued here,
+// as XNU queues it, instead of blocking the requester in sem_down. A requester blocked there could be a worker the
+// pool was waiting for: geod again sat with 24 workers in futex waits and Maps' main thread black for good (Speed 17
+// run fb). A worker whose run ends, and every new request, start queued ones while a constrained slot is free.
+static libsimple_lock_t wq_cpend_lock = LIBSIMPLE_LOCK_INITIALIZER;
+static int wq_cpend_flags[WQ_MAX_THREADS * 4];
+static int wq_cpend_n = 0;
+
+static void wq_cpend_drain(void)
 {
-	struct wq_kevent_data* ev = (struct wq_kevent_data*) _pthread_getspecific_direct(__PTK_DARLING_WORKQ_KEVENT);
-
-	if (ev == NULL)
-		return;
-	_pthread_setspecific_direct(__PTK_DARLING_WORKQ_KEVENT, 0);
-
-	if (nkevents < 0)
-		nkevents = 0;
-	if (nkevents > ev->capacity)
-		nkevents = ev->capacity;
-	if (nkevents > 0 && keventlist != ev->events)
-		memmove(ev->events, keventlist, nkevents * sizeof(struct kevent_qos_s));
-	ev->nevents = nkevents;
-
-	// The requester returns (and `ev` goes away with its stack) once this
-	// is posted; nothing may touch `ev` afterwards.
-	sem_up(&ev->sem);
+	for (;;)
+	{
+		int f;
+		libsimple_lock_lock(&wq_cpend_lock);
+		if (wq_cpend_n == 0 || !sem_trydown(&workq_constrained_sem))
+		{
+			libsimple_lock_unlock(&wq_cpend_lock);
+			return;
+		}
+		f = wq_cpend_flags[0];
+		for (int k = 1; k < wq_cpend_n; k++)
+			wq_cpend_flags[k - 1] = wq_cpend_flags[k];
+		wq_cpend_n--;
+		libsimple_lock_unlock(&wq_cpend_lock);
+		wq_start_one(f, NULL);
+	}
 }
 
-// Re-enters the workqueue entry point on this thread's own stack.
-static void __attribute__((noreturn)) resume_worker(int flags, struct wq_kevent_data* ev, bool terminating)
+// x86Sim: wake a parked workqueue thread (or create one) per requested thread
+static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
 {
-	int thread_self = _pthread_getspecific_direct(_PTHREAD_TSD_SLOT_MACH_THREAD_SELF);
-	dthread_t dthread = _pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF);
+	int i;
 
-	if (!terminating)
+	// x86Sim: arm64 simulator processes (every thread runs a JIT with its own code cache and translation state,
+	// ~20 MB) get at most 24 constrained workqueue threads instead of 64: a slow JIT let backlogs grow
+	// launchd_sim to 66 threads and the boot past its memory budget.
+	// Speed 15: the cap covers constrained requests only, as XNU's constrained pool does. Overcommit, kevent,
+	// workloop and event manager requests (XPC replies, dispatch_sync wakeups, serial queues) keep the 64 thread
+	// limit. With them under the cap too, the requester (here blocking in sem_down, where XNU queues the request)
+	// deadlocked once 24 workers sat in synchronous XPC waits whose replies needed one more thread: geod at Maps'
+	// first open (its main thread waits in GEOConfigGetDictionary), black for ~60 s.
+	wq_cap_init();
+	const bool constrained = wq_flags_constrained(flags);
+
+	extern bool darling_x86sim_arm64;
+	for (i = 0; i < affinity; i++)
 	{
-		_pthread_setspecific_direct(__PTK_DARLING_WORKQ_FLAGS, (uintptr_t) flags);
-		_pthread_setspecific_direct(__PTK_DARLING_WORKQ_KEVENT, (uintptr_t) ev);
+		// Increase the amount of running threads
+		if (constrained && darling_x86sim_arm64 && wq_event == NULL)
+		{
+			libsimple_lock_lock(&wq_cpend_lock);
+			if (wq_cpend_n < (int) (sizeof(wq_cpend_flags) / sizeof(wq_cpend_flags[0])))
+			{
+				wq_cpend_flags[wq_cpend_n++] = flags;
+				libsimple_lock_unlock(&wq_cpend_lock);
+				wq_cpend_drain();
+				continue;
+			}
+			libsimple_lock_unlock(&wq_cpend_lock);
+		}
+		if (constrained)
+			sem_down(&workq_constrained_sem, -1);
+		wq_start_one(flags, wq_event);
 	}
-
-	// `_pthread_wqthread` needs valid flags even when it is only told to
-	// exit (it derives the thread's priority from them).
-	wqueue_entry_point_asm_jump(dthread, thread_self, dthread->stackbottom,
-		(!terminating && ev != NULL) ? ev->events : NULL,
-		flags | WQ_FLAG_THREAD_REUSE,
-		terminating ? WORKQ_EXIT_THREAD_NKEVENT : (ev != NULL ? ev->nevents : 0)
-	);
-
-	__builtin_unreachable();
 }
 
-// The calling worker has finished its request: run the next pending one,
-// or park until one arrives, or exit after WQ_PARK_TIMEOUT idle seconds.
-static void __attribute__((noreturn)) worker_return(void)
+static void wq_start_one(int flags, struct wq_kevent_data* wq_event)
 {
-	int my_flags = (int) (uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WORKQ_FLAGS);
-	struct wq_assignment next;
-	struct parked_thread me;
-	struct timespec ts = { WQ_PARK_TIMEOUT, 0 };
-
-	if (my_flags == 0)
 	{
-		// Not started by us: derive valid flags so the thread can at least
-		// exit cleanly through `_pthread_wqthread`.
-		my_flags = extract_wq_flags(_pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_QOS_CLASS));
-		resume_worker(my_flags, NULL, true);
+		if (flags & WQ_FLAG_THREAD_EVENT_MANAGER)
+			wq_dbg_line("mgr-start", (long) wq_event, flags, workq_sem);
+		sem_down(&workq_sem, -1);
+
+		os_unfair_lock_lock(&workq_parked_lock);
+
+		if (workq_parked_head.tqh_first != NULL)
+		{
+			struct parked_thread* thread;
+
+			thread = workq_parked_head.tqh_first;
+
+			// Resume an existing thread
+			// __simple_printf("Resuming thread %d\n", id);
+
+			thread->flags = flags;
+			thread->event = wq_event;
+
+			// Dequeue
+			TAILQ_REMOVE(&workq_parked_head, thread, entries);
+
+			// Resume the thread
+			sem_up(&thread->sem);
+			os_unfair_lock_unlock(&workq_parked_lock);
+
+			return;
+		}
+
+		os_unfair_lock_unlock(&workq_parked_lock);
+
+		// __simple_printf("Spawning a new thread, nevents=%d\n", (wq_event != NULL) ? wq_event->nevents : -1);
+		if (wq_event != NULL)
+			wq_event_pending = wq_event;
+
+		__darling_thread_create(512*1024, pthread_obj_size, wqueue_entry_point_wrapper, 0,
+				(wq_event != NULL) ? wq_event->events : NULL, flags,
+				(wq_event != NULL) ? wq_event->nevents : 0,
+				&callbacks, NULL);
+
+		/*if (ret < 0)
+		{
+			__simple_printf("Failed to spawn a new thread, err %d\n", -ret);
+			return ret;
+		}*/
 	}
-
-	libsimple_lock_lock(&workq_lock);
-
-	wq_running--;
-	if (is_constrained(my_flags))
-		wq_running_constrained--;
-
-	// Our slot is free. If a request was waiting for one, this thread
-	// services it without parking; the others can only be waiting for the
-	// constrained limit, which only a returning worker frees.
-	if (take_request_locked(&next))
-	{
-		libsimple_lock_unlock(&workq_lock);
-		resume_worker(next.flags, next.kevent, false);
-	}
-
-	me.state = 0;
-	me.flags = 0;
-	me.kevent = NULL;
-	TAILQ_INSERT_HEAD(&workq_parked, &me, entries);
-
-	libsimple_lock_unlock(&workq_lock);
-
-	while (__atomic_load_n(&me.state, __ATOMIC_ACQUIRE) == 0)
-	{
-		long result = LINUX_SYSCALL(__NR_futex, &me.state, FUTEX_WAIT, 0, &ts, NULL, 0);
-
-		// Linux's ETIMEDOUT. EAGAIN means we were just woken, EINTR is a signal
-		// (which starts the timeout over; at worst the thread retires late).
-		if (result == -110)
-			break;
-	}
-
-	libsimple_lock_lock(&workq_lock);
-
-	if (me.state == 0)
-	{
-		// Timed out with nothing assigned: leave the pool.
-		TAILQ_REMOVE(&workq_parked, &me, entries);
-		libsimple_lock_unlock(&workq_lock);
-		resume_worker(my_flags & ~WQ_FLAG_THREAD_KEVENT, NULL, true);
-	}
-
-	// Assigned. The waker removed us from the list and holds no reference to
-	// `me` once it has dropped the lock, which it has since we got it.
-	next.flags = me.flags;
-	next.kevent = me.kevent;
-	libsimple_lock_unlock(&workq_lock);
-
-	resume_worker(next.flags, next.kevent, false);
 }
 
-#else // VARIANT_DYLD
+// x86Sim: XNU runs at most one event manager thread per process (the manager queue and
+// libdispatch's muxnotes, mach-port/proc/signal knotes shared by several sources, are only
+// touched there). We started one for every manager thread request: _dispatch_mgr_queue_poke
+// (WQOPS_QUEUE_REQTHREADS) and kevent batches (WQOPS_QUEUE_REQTHREAD_FOR_KEVENT, kevent_qos.c)
+// each got their own, so one thread unregistered a source (freeing it / its muxnote) while
+// another merged an event for it: "API MISUSE: Resurrection of an object" in
+// _dispatch_kevent_merge and SIGSEGVs on stale unotes (backboardd, when a client died).
+// Requests made while a manager runs are queued and started when it returns.
+static libsimple_lock_t wq_mgr_lock = LIBSIMPLE_LOCK_INITIALIZER;
+static bool wq_mgr_active = false;
+static bool wq_mgr_pending_plain = false;
+static struct wq_kevent_data* wq_mgr_pending_kevent[WQ_MAX_THREADS];
+static int wq_mgr_npending_kevent = 0;
 
-void workq_postfork_child(void)
+static bool wq_mgr_claim(struct wq_kevent_data* wq_event)
 {
+	bool claimed = false;
+	libsimple_lock_lock(&wq_mgr_lock);
+	if (!wq_mgr_active)
+		claimed = wq_mgr_active = true;
+	else if (wq_event == NULL)
+		wq_mgr_pending_plain = true;
+	else if (wq_mgr_npending_kevent < WQ_MAX_THREADS)
+		wq_mgr_pending_kevent[wq_mgr_npending_kevent++] = wq_event;
+	else
+	{
+		__simple_printf("workq: too many pending event manager batches\n");
+		claimed = true;
+	}
+	libsimple_lock_unlock(&wq_mgr_lock);
+	wq_dbg_line(claimed ? "mgr-claim" : "mgr-queued", (long) wq_event, wq_mgr_npending_kevent, wq_mgr_pending_plain);
+	return claimed;
 }
 
-#endif // VARIANT_DYLD
+// Called when an event manager thread finishes a run: start the next queued request
+static void wq_mgr_release(void)
+{
+	struct wq_kevent_data* next = NULL;
+	bool plain = false;
+	int i;
+
+	libsimple_lock_lock(&wq_mgr_lock);
+	if (wq_mgr_npending_kevent > 0)
+	{
+		next = wq_mgr_pending_kevent[0];
+		for (i = 1; i < wq_mgr_npending_kevent; i++)
+			wq_mgr_pending_kevent[i - 1] = wq_mgr_pending_kevent[i];
+		wq_mgr_npending_kevent--;
+	}
+	else if (wq_mgr_pending_plain)
+	{
+		wq_mgr_pending_plain = false;
+		plain = true;
+	}
+	else
+		wq_mgr_active = false;
+	libsimple_lock_unlock(&wq_mgr_lock);
+	wq_dbg_line("mgr-release", (long) next, plain, wq_mgr_npending_kevent);
+
+	if (next != NULL)
+		wq_spawn(WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_EVENT_MANAGER | WQ_FLAG_THREAD_KEVENT, next, 1);
+	else if (plain)
+		wq_spawn(WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_EVENT_MANAGER, NULL, 1);
+}
+#endif
 
 long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 {
 #ifndef VARIANT_DYLD
 	struct wq_kevent_data* wq_event = NULL;
+	
+	// __simple_printf("workq_kernreturn: 0x%x, %p, 0x%x, 0x%x\n", options, item, affinity, prio);
 
 	// item is only used with WQOPS_QUEUE_ADD
 	switch (options)
 	{
+		case WQOPS_THREAD_WORKLOOP_RETURN: // x86Sim: same hand-back as kevent threads
 		case WQOPS_THREAD_KEVENT_RETURN:
-			complete_kevent((struct kevent_qos_s*) item, affinity);
-			// fall through
+		{
+			struct kevent_qos_s* keventlist = item;
+			int nkevents = affinity;
+			
+			// __simple_printf("kevent return, obj=%p, nkevents=%d\n", wq_event, nkevents);
+
+			struct wq_kevent_data* returning = wq_event_inflight_take(keventlist);
+			if (returning == NULL)
+			{
+				returning = wq_event_pending;
+				wq_event_pending = NULL;
+			}
+
+			if (returning != NULL)
+			{
+				if (nkevents > 0 && returning->events != keventlist)
+					memmove(returning->events, keventlist, nkevents * sizeof(struct kevent_qos_s));
+				returning->nevents = nkevents;
+				if (returning->returned != NULL)
+					returning->returned(returning);
+				else
+					sem_up(&returning->sem);
+			}
+			else
+				__simple_printf("wq_event is NULL, something is going to get stuck forever\n");
+		}
 		case WQOPS_THREAD_RETURN:
-			// The thread has completed its job and can be either recycled
-			// or terminated.
-			worker_return();
+		{
+			// Signalizes that the thread has completed its job
+			// and can be either recycled or terminated
+
+			int thread_self;
+			struct parked_thread me;
+			dthread_t dthread;
+			bool terminating = false;
+
+			// x86Sim: the run's flags (wq_spawn's) say which limits it counted against
+			const uintptr_t run_flags = (uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WQ_FLAGS);
+			// x86Sim: an event manager thread's run ends here
+			if (run_flags & WQ_FLAG_THREAD_EVENT_MANAGER)
+			{
+				_pthread_setspecific_direct(__PTK_DARLING_WQ_FLAGS, 0);
+				wq_mgr_release();
+			}
+
+			os_unfair_lock_lock(&workq_parked_lock);
+
+			// Semaphore locked state (wait for wakeup)
+			me.sem = 0;
+
+			// extract initial flags
+			// (in case we only get created and used once and then terminate; `_pthread_wqthread` requires a valid `flags` argument)
+			dthread = _pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF);
+			prio = _pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_QOS_CLASS);
+			// doesn't extract `WQ_FLAG_THREAD_KEVENT` if we had it set, but that shouldn't matter
+			// like i said before, the only case where we actually need these flags to be set here is when the thread is going to die immediately after creation
+			me.flags = extract_wq_flags(prio);
+
+			// Enqueue for future WQOPS_QUEUE_REQTHREADS
+			TAILQ_INSERT_HEAD(&workq_parked_head, &me, entries);
+
+			// Decrease the amount of running threads
+			sem_up(&workq_sem);
+			if (wq_flags_constrained(run_flags))
+				sem_up(&workq_constrained_sem);
+
+			os_unfair_lock_unlock(&workq_parked_lock);
+			if (wq_flags_constrained(run_flags))
+				wq_cpend_drain();
+
+			// Wait until someone calls WQOPS_QUEUE_REQTHREADS
+			// and wakes us up
+			// (x86Sim note: keep the idle timeout. Each reuse leaks a stack frame cycle,
+			// see FINDINGS; exiting idle threads is what keeps that bounded.)
+			if (!sem_down(&me.sem, 15))
+			{
+				// Make sure we haven't just been woken up before locking the queue
+				// and remove us from the queue if not.
+				os_unfair_lock_lock(&workq_parked_lock);
+	
+				if (me.sem > 0)
+				{
+					os_unfair_lock_unlock(&workq_parked_lock);
+					goto wakeup;
+				}
+
+				TAILQ_REMOVE(&workq_parked_head, &me, entries);
+
+				os_unfair_lock_unlock(&workq_parked_lock);
+
+				terminating = true;
+
+				// resume the thread; it'll call `_pthread_wqthread_exit` and kill itself
+				goto resume_thread;
+			}
+
+wakeup: // we actually want to go back into the thread to do work
+			// __simple_printf("Thread %d woken up, prio=%d\n", thread_self, me.flags & WQ_FLAG_THREAD_PRIOMASK);
+
+			if (me.event)
+				wq_event_pending = me.event;
+
+resume_thread: // we want the thread to resume, but it might be just to die
+			// reset stack and call entry point again with WQ_FLAG_THREAD_REUSE
+			thread_self = _pthread_getspecific_direct(_PTHREAD_TSD_SLOT_MACH_THREAD_SELF);
+			dthread = _pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF);
+
+			// x86Sim: re-enter on the thread's entry stack (not this deep one)
+			wqueue_entry_point_asm_jump_entry_stack(dthread, thread_self, dthread->stackbottom, 
+				(!terminating && me.event) ? me.event->events : NULL, 
+				me.flags | WQ_FLAG_THREAD_REUSE,
+				terminating ? WORKQ_EXIT_THREAD_NKEVENT : (me.event ? me.event->nevents : 0)
+			);
+			
+			__builtin_unreachable();
+
+			return 0;
+		}
 		case WQOPS_SET_EVENT_MANAGER_PRIORITY:
 		case WQOPS_QUEUE_NEWSPISUPP:
 			return 0;
@@ -516,16 +540,36 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 		{
 			wq_event = (struct wq_kevent_data*) item;
 			affinity = 1;
+			wq_event_inflight_add(wq_event);
 		}
 		case WQOPS_QUEUE_REQTHREADS2: // with prop bucket
 		case WQOPS_QUEUE_REQTHREADS:
 		{
 			// affinity contains thread count
-			if (affinity <= 0)
-				return 0;
 
-			// Never waits for a worker: what cannot run now stays pending.
-			return queue_requests(extract_wq_flags(prio), affinity, wq_event);
+			int i, flags = extract_wq_flags(prio);
+
+			// x86Sim: REQTHREADS2 asks for cooperative pool threads (XNU's workq_reqthreads(..., cooperative =
+			// true)): their upcall carries WQ_FLAG_THREAD_COOPERATIVE, so libpthread hands libdispatch a priority
+			// with _PTHREAD_PRIORITY_COOPERATIVE_FLAG and the worker drains the cooperative root queue. Without
+			// it the worker drained the plain root queue of that QoS, and work on the cooperative queues (every
+			// Swift concurrency job on the global executor: Task.detached, async let, continuations resumed off
+			// the main actor) never ran: WebKit's BrowserEngineKit process launches never completed.
+			if (options == WQOPS_QUEUE_REQTHREADS2 && wq_event == NULL)
+				flags = (flags & ~WQ_FLAG_THREAD_OVERCOMMIT) | WQ_FLAG_THREAD_COOPERATIVE;
+
+			if (wq_event != NULL)
+				flags |= WQ_FLAG_THREAD_KEVENT;
+			if (wq_event != NULL && wq_event->workloop)
+				flags |= WQ_FLAG_THREAD_WORKLOOP;
+			
+			// __simple_printf("Thread requested with prio %d\n", prio & WQ_FLAG_THREAD_PRIOMASK);
+
+			// x86Sim: one event manager thread at a time (as XNU)
+			if ((flags & WQ_FLAG_THREAD_EVENT_MANAGER) && !wq_mgr_claim(wq_event))
+				return 0;
+			wq_spawn(flags, wq_event, affinity);
+			return 0;
 		}
 		case WQOPS_SETUP_DISPATCH: {
 			// TODO: actually do something with the info passed in
@@ -548,35 +592,45 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 #endif
 }
 
-// A counting semaphore: *sem is the number of tokens, and waiters sleep while it's zero.
-// Returns 0 only if the timeout really expired, as the caller then assumes nobody woke it up.
-// An interrupted wait starts the timeout over, which at worst retires an idle thread late.
+// x86Sim: a counting semaphore that cannot lose a post. The old one stored -1 after
+// decrementing (and 1 after incrementing), so a post that landed between a waiter's
+// decrement and its store was overwritten and the waiter slept on. A parked workqueue
+// thread then missed its WQOPS_QUEUE_REQTHREADS wakeup: the request was dropped and the
+// queue it was for (e.g. launchd_sim's after "uncorking domain") ran only when some later
+// event poked the workqueue again. It also took EINTR/EAGAIN from the futex as a post or
+// a timeout. Now the value is never negative, waiters sleep while it is 0, and only
+// ETIMEDOUT ends a wait without taking a post.
 int sem_down(int* sem, int timeout)
 {
 	struct timespec ts = { timeout, 0 };
 
-	while (true)
+	for (;;)
 	{
-		int value = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
-
-		while (value > 0)
+		int v = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
+		while (v > 0)
 		{
-			if (__atomic_compare_exchange_n(sem, &value, value - 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+			if (__atomic_compare_exchange_n(sem, &v, v - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
 				return 1;
 		}
 
-		long result = LINUX_SYSCALL(__NR_futex, sem, FUTEX_WAIT, 0, (timeout != -1) ? &ts : NULL, NULL, 0);
-
-		// Linux's ETIMEDOUT. EAGAIN means a token just arrived, and EINTR is just a signal.
-		if (result == -110)
+		int r = __linux_futex_reterr(sem, FUTEX_WAIT, v, (timeout != -1) ? &ts : NULL, 0, 0);
+		if (r == -ETIMEDOUT)
+		{
+			v = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
+			while (v > 0)
+			{
+				if (__atomic_compare_exchange_n(sem, &v, v - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+					return 1;
+			}
 			return 0;
+		}
 	}
 }
 
 void sem_up(int* sem)
 {
-	__atomic_fetch_add(sem, 1, __ATOMIC_RELEASE);
-	LINUX_SYSCALL(__NR_futex, sem, FUTEX_WAKE, 1, NULL, NULL, 0);
+	__atomic_add_fetch(sem, 1, __ATOMIC_RELEASE);
+	__linux_futex_reterr(sem, FUTEX_WAKE, 1, NULL, 0, 0);
 }
 
 #define __PTHREAD_PRIORITY_CBIT_USER_INTERACTIVE 0x20

@@ -72,6 +72,7 @@ long copyout_string_truncated(const char* str, char* out, unsigned long* out_len
 			len = *out_len;
 	}
 
+	// x86Sim: like XNU, the length includes the terminating NUL
 	if (out_len != NULL)
 		*out_len = len;
 	return 0;

@@ -46,8 +46,8 @@ long sys_socketpair(int domain, int type, int protocol, int sv[2])
 		ret = -EMFILE;
 	}
 	else {
-		nosigpipe_created(sv[0]);
-		nosigpipe_created(sv[1]);
+		socket_nosigpipe_close(sv[0]);
+		socket_nosigpipe_close(sv[1]);
 	}
 
 	return ret;

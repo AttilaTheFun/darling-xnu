@@ -81,60 +81,53 @@ int sockaddr_fixup_from_bsd(struct sockaddr_fixup* out, const void* bsd_sockaddr
 	return ret;
 }
 
-int sockaddr_fixup_from_linux(struct sockaddr_fixup* out, const void* linux_sockaddr, int linux_sockaddr_len, int out_capacity) {
-	struct sockaddr_fixup bsd;
-	int in_len, ret;
+// x86Sim: converted in a local copy and written back bounded by cap, the size of the caller's buffer (the kernel's
+// length can exceed it: the address was truncated). The in-place version wrote a whole sun_path (strncpy pads all 104
+// bytes) into whatever buffer the caller had, and strcpy'd a path an unnamed socket (a socketpair end: length 2) never
+// had: RealityKit's getsockname on a socketpair into a small sockaddr smashed its stack (__stack_chk_fail).
+// Returns the BSD length written (as XNU: min(address length, cap)), or a BSD errno.
+int sockaddr_fixup_from_linux(struct sockaddr_fixup* out, const void* linux_sockaddr, int linux_sockaddr_len, int cap) {
+	struct {
+		struct sockaddr_fixup sa;
+		char extra[16];  // Linux's sun_path is 108 bytes, BSD's 104
+	} tmp;
+	int ret, n = linux_sockaddr_len;
 
-	if (out_capacity < 0)
-		out_capacity = 0;
-
-	/* The kernel reports the full address length but stores no more than
-	 * the caller's buffer holds, so only that much of the input is there. */
-	in_len = linux_sockaddr_len < out_capacity ? linux_sockaddr_len : out_capacity;
+	if (cap < 0) cap = 0;
+	if (n > cap) n = cap;
+	if (n > (int)sizeof(tmp)) n = sizeof(tmp);
+	if (n < 0) n = 0;
+	memset(&tmp, 0, sizeof(tmp));
+	memcpy(&tmp, linux_sockaddr, n);
 	ret = linux_sockaddr_len;
 
-	if (out != linux_sockaddr)
-		memmove(out, linux_sockaddr, in_len);
-	if (in_len < (int) offsetof(struct sockaddr_fixup, sun_path))
-		return ret;
+	tmp.sa.bsd_family = sfamily_linux_to_bsd(tmp.sa.linux_family);
 
-	out->bsd_family = sfamily_linux_to_bsd(out->linux_family);
+	if (tmp.sa.bsd_family == PF_LOCAL) {
+		int plen = n - (int)(sizeof(tmp.sa) - sizeof(tmp.sa.sun_path));
+		if (plen > 0 && tmp.sa.sun_path[0] != '\0') {
+			struct vchroot_unexpand_args vc;
+			if (plen >= (int)sizeof(vc.path)) plen = sizeof(vc.path) - 1;
+			memcpy(vc.path, tmp.sa.sun_path, plen);
+			vc.path[plen] = '\0';
 
-	// An unnamed AF_UNIX address (such as the peer of an accepted
-	// connection) ends after the family, and an abstract one starts with
-	// a NUL. Neither has a path to translate, and sun_path holds whatever
-	// the caller's buffer contained.
-	if (out->bsd_family == PF_LOCAL &&
-			(in_len <= (int) __builtin_offsetof(struct sockaddr_fixup, sun_path) ||
-			 out->sun_path[0] == '\0')) {
-		out->bsd_length = ret;
-		return ret;
+			ret = vchroot_unexpand(&vc);
+			if (ret < 0)
+				return errno_linux_to_bsd(ret);
+
+			memset(tmp.sa.sun_path, 0, sizeof(tmp.sa.sun_path));
+			strncpy(tmp.sa.sun_path, vc.path, sizeof(tmp.sa.sun_path) - 1);
+			ret = sizeof(tmp.sa) - sizeof(tmp.sa.sun_path) + strlen(tmp.sa.sun_path) + 1;
+		} else if (plen > 0) {
+			ret = linux_sockaddr_len;  // abstract name: kept as is
+		} else {
+			ret = sizeof(tmp.sa) - sizeof(tmp.sa.sun_path);  // unnamed
+		}
 	}
 
-	if (out->bsd_family == PF_LOCAL) {
-		struct vchroot_unexpand_args vc;
-
-		copy_path(vc.path, sizeof(vc.path), out, in_len);
-
-		ret = vchroot_unexpand(&vc);
-		if (ret < 0)
-			return errno_linux_to_bsd(ret);
-
-		/* Build the Darwin struct sockaddr_un aside and copy out only what
-		 * the caller's buffer holds: the translated path can be longer than
-		 * the host one, and the buffer can be shorter than a full
-		 * sockaddr_un. As on macOS, the returned length is still the full
-		 * address length. */
-		bsd.bsd_family = PF_LOCAL;
-		strncpy(bsd.bsd_sun_path, vc.path, sizeof(bsd.bsd_sun_path) - 1);
-		bsd.bsd_sun_path[sizeof(bsd.bsd_sun_path) - 1] = '\0';
-		ret = (int) (offsetof(struct sockaddr_fixup, bsd_sun_path) + strlen(bsd.bsd_sun_path) + 1);
-		bsd.bsd_length = ret;
-
-		memcpy(out, &bsd, ret < out_capacity ? ret : out_capacity);
-		return ret;
-	}
-
-	out->bsd_length = ret;
+	if (ret > (int)sizeof(tmp.sa)) ret = sizeof(tmp.sa);
+	tmp.sa.bsd_length = ret;
+	if (ret > cap) ret = cap;
+	memcpy(out, &tmp, ret);
 	return ret;
 }

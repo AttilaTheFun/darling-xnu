@@ -562,7 +562,7 @@ static void install_sigexc_handler(int linux_signum, bool restart, bool onstack)
 	sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO;
 	if (restart)
 		sa.sa_flags |= LINUX_SA_RESTART;
-	if (onstack)
+	if (onstack || SIGEXC_RED_ZONE != 0) // red zone: always the alternate stack
 		sa.sa_flags |= LINUX_SA_ONSTACK;
 	sa.sa_restorer = sig_restorer;
 
@@ -829,7 +829,17 @@ static bool emulate_darling_tsd_read(const struct linux_siginfo* info, struct li
 	if (info->si_code != 1 /* ILL_ILLOPC */ || (uintptr_t)info->si_addr != (uintptr_t)regs->pc)
 		return false;
 	uint32_t destination;
-	if (!darling_tsd_trap_decode(*(const uint32_t*)regs->pc, &destination))
+	uint32_t insn = *(const uint32_t*)regs->pc;
+	if (darling_counter_trap_decode(insn, &destination)) {
+		// Darling's mach_absolute_time: CLOCK_MONOTONIC in nanoseconds
+		struct { long tv_sec, tv_nsec; } ts = { 0, 0 };
+		LINUX_SYSCALL(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, &ts);
+		if (destination != 31)
+			regs->regs[destination] = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+		regs->pc += sizeof(uint32_t);
+		return true;
+	}
+	if (!darling_tsd_trap_decode(insn, &destination))
 		return false;
 	if (destination != 31)
 		regs->regs[destination] = (uintptr_t)sys_thread_get_tsd_base();
@@ -855,6 +865,29 @@ static bool default_action_ignores(int bsd_signum)
 		default:
 			return false;
 	}
+}
+
+// Signal taps: libkqueue's EVFILT_SIGNAL registers one (__darling_sigexc_add_tap) to count every signal the process
+// receives, as XNU's kqueue records a signal when it is posted, whatever its disposition (dispatch signal sources:
+// the app usually sets SIG_IGN). libkqueue used to rely on a signalfd plus blocking the signal on the registering
+// thread only: a process-directed signal that Linux delivered to any other thread came here and was dropped as
+// ignored, so a source missed most signals. Called from the handler: taps must be async-signal-safe.
+#define SIGEXC_MAX_TAPS 4
+static void (*volatile sigexc_taps[SIGEXC_MAX_TAPS])(int bsd_signum);
+
+VISIBLE
+int __darling_sigexc_add_tap(void (*tap)(int bsd_signum))
+{
+	for (int i = 0; i < SIGEXC_MAX_TAPS; i++)
+	{
+		if (sigexc_taps[i] == tap)
+			return 0;
+		if (__sync_bool_compare_and_swap(&sigexc_taps[i], NULL, tap))
+			return 0;
+		if (sigexc_taps[i] == tap)
+			return 0;
+	}
+	return -1;
 }
 
 void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
@@ -1023,6 +1056,13 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 	}
 
 	linux_signum = signum_bsd_to_linux(bsd_signum);
+
+	for (int i = 0; i < SIGEXC_MAX_TAPS; i++)
+	{
+		void (*tap)(int) = sigexc_taps[i];
+		if (tap)
+			tap(bsd_signum);
+	}
 
 	if (sig_handlers[linux_signum] != SIG_IGN
 			&& !(sig_handlers[linux_signum] == SIG_DFL && default_action_ignores(bsd_signum)))
@@ -1449,6 +1489,12 @@ void float_state_to_mcontext(const arm_neon_state64_t_linux* s, unsigned char* r
 
 void sigexc_thread_setup(void)
 {
+	// x86Sim: a new thread inherits its creator's signal mask, which can have the
+	// SIGEXC/S2C signals blocked (threads started from inside a syscall, e.g. the
+	// workqueue). darlingserver then cannot reach the thread for S2C calls and both
+	// sides wait forever. Make sure they are unblocked.
+	sigexc_setup2();
+
 	// [guard page][sigexc_thread_state][stack]
 	struct linux_stack newstack = {
 		.ss_flags = 0,

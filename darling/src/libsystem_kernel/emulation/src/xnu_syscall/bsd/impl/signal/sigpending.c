@@ -9,7 +9,7 @@
 
 long sys_sigpending(sigset_t* set)
 {
-	linux_sigset_t set_linux;
+	linux_sigset_t set_linux = 0;
 	int ret;
 
 	// sigpending(2) reports no errors: XNU stores the set only when one is given

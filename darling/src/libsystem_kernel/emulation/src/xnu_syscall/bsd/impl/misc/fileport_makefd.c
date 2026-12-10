@@ -8,6 +8,7 @@
 
 #include <darlingserver/rpc.h>
 
+// x86Sim: see fileport_makeport.c
 long sys_fileport_makefd(int port)
 {
 	int fd = -1;

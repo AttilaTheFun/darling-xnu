@@ -1,9 +1,9 @@
 #ifndef LINUX_GETATTRLISTBULK_H
 #define LINUX_GETATTRLISTBULK_H
 
-#include <darling/emulation/conversion/xattr/getattrlist.h>
+#include <stdint.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/xattr/getattrlist.h>
 
-long sys_getattrlistbulk(int fd, struct xnu_attrlist* alist, void* attribute_buffer,
-	__SIZE_TYPE__ buffer_size, unsigned long options);
+long sys_getattrlistbulk(int dirfd, struct xnu_attrlist* alist, void* attributeBuffer, __SIZE_TYPE__ bufferSize, uint64_t options);
 
 #endif // LINUX_GETATTRLISTBULK_H

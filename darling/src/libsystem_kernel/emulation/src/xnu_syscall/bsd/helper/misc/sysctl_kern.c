@@ -31,6 +31,8 @@
 enum {
 	_KERN_MSGBUF = 1000,
 	_KERN_OSPRODUCTVERSION,
+	_KERN_BOOTARGS,
+	_KERN_BOOTSESSIONUUID, // x86Sim
 	_KERN_SECURE_KERNEL,
 	_KERN_MEMORYSTATUS_LEVEL,
 	_KERN_NUM_FILES,
@@ -62,6 +64,8 @@ static sysctl_handler(handle_usrstack64);
 static sysctl_handler(handle_sysv_semmns);
 static sysctl_handler(handle_osproductversion);
 static sysctl_handler(handle_osrevision);
+static sysctl_handler(handle_bootargs);
+static sysctl_handler(handle_bootsessionuuid);
 static sysctl_handler(handle_hv_vmm_present);
 static sysctl_handler(handle_secure_kernel);
 
@@ -97,6 +101,8 @@ const struct known_sysctl sysctls_kern[] = {
 	{ .oid = KERN_USRSTACK32, .type = CTLTYPE_INT, .exttype = "I", .name = "usrstack", .handler = handle_usrstack32 },
 	{ .oid = KERN_USRSTACK64, .type = CTLTYPE_QUAD, .exttype = "Q", .name = "usrstack64", .handler = handle_usrstack64 },
 	{ .oid = _KERN_OSPRODUCTVERSION, .type = CTLTYPE_STRING, .exttype = "S", .name = "osproductversion", .handler = handle_osproductversion },
+	{ .oid = _KERN_BOOTARGS, .type = CTLTYPE_STRING, .exttype = "S", .name = "bootargs", .handler = handle_bootargs },
+	{ .oid = _KERN_BOOTSESSIONUUID, .type = CTLTYPE_STRING, .exttype = "S", .name = "bootsessionuuid", .handler = handle_bootsessionuuid },
 	{ .oid = KERN_OSREV, .type = CTLTYPE_INT, .exttype = "I", .name = "osrevision", .handler = handle_osrevision },
 	{ .oid = _KERN_HV_VMM_PRESENT, .type = CTLTYPE_INT, .exttype = "I", .name = "hv_vmm_present", .handler = handle_hv_vmm_present },
 	{ .oid = _KERN_SECURE_KERNEL, .type = CTLTYPE_INT, .exttype = "I", .name = "secure_kernel", .handler = handle_secure_kernel },
@@ -169,83 +175,36 @@ sysctl_handler(handle_argmax)
 	return 0;
 }
 
-// Linux clock IDs (Darwin's <time.h> numbers its clocks differently).
-#define LINUX_CLOCK_REALTIME 0
-#define LINUX_CLOCK_BOOTTIME 7
-
-// Last boot time read from /proc/stat, in seconds; 0 until the first read.
-static unsigned long boottime_cache;
-
-static int read_proc_boottime(unsigned long* seconds)
-{
-	int fd = sys_open_nocancel("/proc/stat", BSD_O_RDONLY, 0);
-	if (fd < 0)
-		return fd;
-	struct rdline_buffer buffer;
-	_readline_init(&buffer);
-	const char* line;
-	*seconds = 0;
-	while ((line = _readline(fd, &buffer)) != NULL)
-	{
-		if (strncmp(line, "btime ", 6) == 0)
-		{
-			if (!parse_proc_boottime(line + 6, seconds))
-				*seconds = 0;
-			break;
-		}
-	}
-	close_internal(fd);
-	return *seconds ? 0 : -EIO;
-}
-
-// Linux derives btime from the offset between CLOCK_REALTIME and
-// CLOCK_BOOTTIME, which only moves when the wall clock is set. Libc reads
-// kern.boottime twice for every CLOCK_MONOTONIC query, so keep the last
-// btime and only go back to /proc/stat when the current offset has left
-// the second that btime describes.
-static bool boottime_cache_valid(unsigned long seconds)
-{
-	struct timespec boot, real;
-
-	if (seconds == 0)
-		return false;
-	if (LINUX_SYSCALL(__NR_clock_gettime, LINUX_CLOCK_BOOTTIME, &boot) < 0)
-		return false;
-	if (LINUX_SYSCALL(__NR_clock_gettime, LINUX_CLOCK_REALTIME, &real) < 0)
-		return false;
-
-	long long offset_ns = (long long)(real.tv_sec - boot.tv_sec) * 1000000000LL
-		+ (real.tv_nsec - boot.tv_nsec);
-	long long cached_ns = (long long)seconds * 1000000000LL;
-
-	return offset_ns >= cached_ns && offset_ns < cached_ns + 1000000000LL;
-}
-
 sysctl_handler(handle_boottime)
 {
-	if (_new != NULL || newlen != 0)
-		return -EPERM;
-	if (old == NULL)
-	{
-		*oldlen = sizeof(struct bsd_timeval);
-		return 0;
-	}
-	if (*oldlen < sizeof(struct bsd_timeval))
-		return -EINVAL;
+	// x86Sim: the boot time to the microsecond, as realtime minus the monotonic clock mach_absolute_time() counts
+	// (Linux CLOCK_MONOTONIC), computed once per process so it doesn't jump around (libc's _mach_boottime_usec loops
+	// until two reads agree). It was the realtime minus sysinfo's whole-second uptime with the microseconds set to 0:
+	// libc's clock_gettime(CLOCK_MONOTONIC) (realtime minus boot time) then disagreed with mach_absolute_time() by the
+	// lost fraction, and its seconds stepped back and forth by 1 s within every second.
+	static long long boottime_usec = -1;
+	struct bsd_timeval* tv;
 
-	unsigned long seconds = __atomic_load_n(&boottime_cache, __ATOMIC_RELAXED);
-	if (!boottime_cache_valid(seconds))
+	if (boottime_usec < 0)
 	{
-		int err = read_proc_boottime(&seconds);
-		if (err < 0)
-			return err;
-		__atomic_store_n(&boottime_cache, seconds, __ATOMIC_RELAXED);
+		struct { long tv_sec; long tv_nsec; } rt, mt;
+		if (LINUX_SYSCALL(__NR_clock_gettime, 0 /* CLOCK_REALTIME */, &rt) < 0
+				|| LINUX_SYSCALL(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, &mt) < 0)
+			return -EINVAL;
+		long long ns = (rt.tv_sec - mt.tv_sec) * 1000000000LL + (rt.tv_nsec - mt.tv_nsec);
+		boottime_usec = ns / 1000;
 	}
 
-	struct bsd_timeval* value = old;
-	value->tv_sec = seconds;
-	value->tv_usec = 0;
-	*oldlen = sizeof(*value);
+	tv = (struct bsd_timeval*) old;
+	if (tv != NULL)
+	{
+		if (*oldlen < sizeof(*tv))
+			return -EINVAL;
+		tv->tv_sec = boottime_usec / 1000000;
+		tv->tv_usec = boottime_usec % 1000000;
+	}
+	*oldlen = sizeof(*tv);
+	
 	return 0;
 }
 
@@ -256,6 +215,16 @@ sysctl_handler(handle_ostype)
 	return copyout_string(s, (char*) old, oldlen);
 }
 
+// The iOS simulator runtime refuses to start on hosts older than macOS 14
+// (Darwin 23). Report a macOS 26 kernel to processes on a foreign libSystem.
+// x86Sim sdkcov P9: the 27.2 runtimes' reference host, macOS 27.0, reports kern.osrelease 27.0.0 (with
+// kern.osversion 26A428 and kern.osproductversion 27.0 below).
+#define FOREIGN_LIBSYSTEM_RELEASE "27.0.0"
+
+#ifndef VARIANT_DYLD
+extern bool darling_foreign_libsystem(void);
+#endif
+
 sysctl_handler(handle_osrelease)
 {
 	const char* s = EMULATED_RELEASE;
@@ -263,7 +232,49 @@ sysctl_handler(handle_osrelease)
 	if (identity != NULL && identity->os_release[0] != '\0')
 		s = identity->os_release;
 
-	return copyout_string(s, (char*) old, oldlen);
+#ifndef VARIANT_DYLD
+	if (darling_foreign_libsystem())
+		s = FOREIGN_LIBSYSTEM_RELEASE;
+#endif
+
+	copyout_string(s, (char*) old, oldlen);
+	return 0;
+}
+
+// No boot arguments (launchd_sim requires the sysctl to exist)
+sysctl_handler(handle_bootargs)
+{
+	copyout_string("", (char*) old, oldlen);
+	return 0;
+}
+
+// x86Sim: kern.bootsessionuuid from Linux's boot_id (upper case, as on Darwin). Missing, PosterBoard's
+// pbf_bootInstanceIdentifier was nil, its transient-info URL too, and it crashed (no wallpaper).
+sysctl_handler(handle_bootsessionuuid)
+{
+	static char uuid[40];
+	if (!uuid[0])
+	{
+		char buf[40] = {0};
+		int fd = sys_open("/proc/sys/kernel/random/boot_id", BSD_O_RDONLY, 0);
+		if (fd >= 0)
+		{
+			int n = sys_read(fd, buf, 36);
+			close_internal(fd);
+			if (n == 36)
+			{
+				for (int i = 0; i < 36; i++)
+					buf[i] = (buf[i] >= 'a' && buf[i] <= 'f') ? buf[i] - 'a' + 'A' : buf[i];
+				buf[36] = 0;
+				for (int i = 0; i <= 36; i++)
+					uuid[i] = buf[i];
+			}
+		}
+	}
+	if (!uuid[0])
+		return -ENOENT;
+	copyout_string(uuid, (char*) old, oldlen);
+	return 0;
 }
 
 sysctl_handler(handle_version)
@@ -280,12 +291,20 @@ sysctl_handler(handle_version)
 	return copyout_string(buf, (char*) old, oldlen);
 }
 
+// x86Sim: kern.osversion of a simulator process is the host's build too, as kern.osproductversion below (26A428:
+// macOS 27.0, the reference Mac's). FoundationModels' minimumMacOSVersionForSimulatorSupport reads it: with Darling's
+// "20G1120" (macOS 11) a watchOS LanguageModelSession on the Private Cloud Compute model failed "Host is not running
+// macOS 27." where Apple's watchOS 27.2 simulator answers "This device does not support Apple Intelligence."
+#define X86SIM_SIM_HOST_OSVERSION "26A428"
+static int x86sim_simulator_process(void);
 sysctl_handler(handle_osversion)
 {
 	const char* s = EMULATED_OSVERSION;
 	const dserver_platform_identity_t* identity = platform_identity();
 	if (identity != NULL && identity->os_version[0] != '\0')
 		s = identity->os_version;
+	if (x86sim_simulator_process())
+		s = X86SIM_SIM_HOST_OSVERSION;
 
 	return copyout_string(s, (char*) old, oldlen);
 }
@@ -447,14 +466,37 @@ sysctl_handler(handle_usrstack64)
 	return 0;
 }
 
+// x86Sim: in an iOS simulator process, kern.osproductversion is the *host's* macOS version (the simulator's own
+// version comes from its SystemVersion.plist). Simulator frameworks decide what the host offers from it: FileProvider
+// uses its host service (com.apple.FileProvider.sim2host: open by id, mkdirat, ...) only for a host of macOS 15 or
+// later, and failed every such call with ENOSYS for our "11.7.4" (Files could not open a document). iOS 26.5
+// simulators run on macOS 26; spike3/fpsim2host stands in for that host service. Other processes keep Darling's.
+// 27.0 (sdkcov P9): the 27.2 simulator runtimes' reference host (Xcode 27.2's Mac) runs macOS 27.0 (build 26A428,
+// kern.osversion above).
+#define X86SIM_SIM_HOST_OSPRODUCTVERSION "27.0"
+uint32_t _proc_platform(int32_t pid);
+extern long sys_getpid(void);
+static int x86sim_simulator_process(void) {
+	static int simulator = -1;
+	if (simulator < 0) {
+		// x86Sim Platforms 1: tvOS and watchOS simulator processes too (PLATFORM_TVOSSIMULATOR 8, WATCHOSSIMULATOR 9);
+		// Platforms 2: visionOS (PLATFORM_VISIONOSSIMULATOR 12)
+		uint32_t p = _proc_platform(sys_getpid());
+		simulator = p == 7 /* PLATFORM_IOSSIMULATOR */ || p == 8 || p == 9 || p == 12;
+	}
+	return simulator;
+}
 static sysctl_handler(handle_osproductversion) {
 	const char* s = EMULATED_OSPRODUCTVERSION;
 	const dserver_platform_identity_t* identity = platform_identity();
 	if (identity != NULL && identity->os_product_version[0] != '\0')
 		s = identity->os_product_version;
+	if (x86sim_simulator_process())
+		s = X86SIM_SIM_HOST_OSPRODUCTVERSION;
 
-	return copyout_string(s, (char*)old, oldlen);
-}
+	copyout_string(s, (char*)old, oldlen);
+	return 0;
+};
 
 // Apple no longer changes this value
 // https://lists.apple.com/archives/darwin-dev/2005/Jul/msg00029.html

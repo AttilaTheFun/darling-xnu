@@ -57,37 +57,32 @@ void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat)
 	stat->st_mtimespec.tv_nsec = lstat->st_mtime_nsec;
 	stat->st_ctimespec.tv_sec = lstat->st_ctime;
 	stat->st_ctimespec.tv_nsec = lstat->st_ctime_nsec;
+	// x86Sim: was left uninitialized (stack garbage in getattrlist's ATTR_CMN_CRTIME/ADDEDTIME); Linux
+	// stat has no birth time, so use the earlier of mtime and ctime
+	if (lstat->st_mtime < lstat->st_ctime || (lstat->st_mtime == lstat->st_ctime && lstat->st_mtime_nsec < lstat->st_ctime_nsec))
+		stat->st_birthtimespec = stat->st_mtimespec;
+	else
+		stat->st_birthtimespec = stat->st_ctimespec;
 	stat->st_flags = 0;
 }
 
-static unsigned int statfs_flags_linux_to_bsd(long linux_flags)
+// x86Sim: Linux ST_* mount flags to BSD MNT_* (they were copied unconverted: Linux's ST_VALID read as MNT_UNION,
+// ST_RELATIME as MNT_LOCAL, and MNT_LOCAL was missing elsewhere; dirhelper (confstr/_dirhelper_relative) refuses
+// non-local volumes with ENODEV, so chronod could not create its widget archive directories)
+static unsigned int statfs_flags_linux_to_bsd(unsigned long lflags, long ftype)
 {
-	unsigned int bsd_flags = 0;
-
-	#define LINUX_ST_RDONLY      0x0001
-	#define LINUX_ST_NOSUID      0x0002
-	#define LINUX_ST_NODEV       0x0004
-	#define LINUX_ST_NOEXEC      0x0008
-	#define LINUX_ST_SYNCHRONOUS 0x0010
-
-	#define BSD_MNT_RDONLY       0x00000001
-	#define BSD_MNT_SYNCHRONOUS  0x00000002
-	#define BSD_MNT_NOEXEC       0x00000004
-	#define BSD_MNT_NOSUID       0x00000008
-	#define BSD_MNT_NODEV        0x00000010
-
-	if (linux_flags & LINUX_ST_RDONLY)
-		bsd_flags |= BSD_MNT_RDONLY;
-	if (linux_flags & LINUX_ST_SYNCHRONOUS)
-		bsd_flags |= BSD_MNT_SYNCHRONOUS;
-	if (linux_flags & LINUX_ST_NOEXEC)
-		bsd_flags |= BSD_MNT_NOEXEC;
-	if (linux_flags & LINUX_ST_NOSUID)
-		bsd_flags |= BSD_MNT_NOSUID;
-	if (linux_flags & LINUX_ST_NODEV)
-		bsd_flags |= BSD_MNT_NODEV;
-
-	return bsd_flags;
+	unsigned int f = 0;
+	if (lflags & 0x0001) f |= 0x00000001; // ST_RDONLY -> MNT_RDONLY
+	if (lflags & 0x0002) f |= 0x00000008; // ST_NOSUID -> MNT_NOSUID
+	if (lflags & 0x0004) f |= 0x00000010; // ST_NODEV -> MNT_NODEV
+	if (lflags & 0x0008) f |= 0x00000004; // ST_NOEXEC -> MNT_NOEXEC
+	if (lflags & 0x0010) f |= 0x00000002; // ST_SYNCHRONOUS -> MNT_SYNCHRONOUS
+	if (lflags & 0x0400) f |= 0x10000000; // ST_NOATIME -> MNT_NOATIME
+	// local unless NFS (0x6969), SMB/CIFS (0x517b, 0xff534d42, 0xfe534d42) or FUSE (0x65735546)
+	if (ftype != 0x6969 && ftype != 0x517b && ftype != (long)0xff534d42 && ftype != (long)0xfe534d42 && ftype != 0x65735546)
+		f |= 0x00001000; // MNT_LOCAL
+	f |= 0x00008000; // MNT_DOVOLFS (volfs-style lookups; getattrlist reports PATH_FROM_ID)
+	return f;
 }
 
 void statfs_linux_to_bsd64(const struct linux_statfs64* lstat, struct bsd_statfs64* stat)
@@ -102,7 +97,13 @@ void statfs_linux_to_bsd64(const struct linux_statfs64* lstat, struct bsd_statfs
 	stat->f_files = lstat->f_files;
 	stat->f_ffree = lstat->f_ffree;
 	stat->f_fsid = lstat->f_fsid;
-	stat->f_flags = statfs_flags_linux_to_bsd(lstat->f_flags);
+	stat->f_flags = statfs_flags_linux_to_bsd(lstat->f_flags, lstat->f_type);
+}
+
+// x86Sim: see common.h
+void stat_set_flags64(darling_stat64_t* stat, unsigned int flags)
+{
+	stat->st_flags = flags;
 }
 
 // A count that doesn't fit the legacy structure's 32-bit long fields.

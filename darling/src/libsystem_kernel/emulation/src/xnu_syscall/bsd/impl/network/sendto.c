@@ -9,7 +9,9 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
-#include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/route.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
 
 extern void *memcpy(void *dest, const void *src, __SIZE_TYPE__ n);
 
@@ -35,6 +37,11 @@ static long sys_sendto_common(int fd, const void* buffer, unsigned long length,
 	int ret, linux_flags;
 
 	struct sockaddr_fixup* fixed = NULL;
+	long route_ret;
+
+	// x86Sim: PF_ROUTE sockets (willi/darling-xnu#7) are answered in the writer's thread
+	if (ROUTE_SOCKET_ACTIVE() && route_socket_write(fd, buffer, length, sockaddr != NULL, &route_ret))
+		return route_ret;
 
 	if (socklen > 512)
 		return -EINVAL;
@@ -46,9 +53,12 @@ static long sys_sendto_common(int fd, const void* buffer, unsigned long length,
 			return ret;
 	}
 
-	linux_flags = msgflags_bsd_to_linux(flags);
-	if (nosigpipe_get(fd))
-		linux_flags |= LINUX_MSG_NOSIGNAL;
+	// x86Sim: willi/darling-xnu#8: Linux never raises SIGPIPE; XNU's is raised below unless SO_NOSIGPIPE/MSG_NOSIGNAL
+	linux_flags = msgflags_bsd_to_linux(flags) | LINUX_MSG_NOSIGNAL;
+	// x86Sim: a local datagram send never blocks, as on XNU (sockextra.h)
+	const int unix_dgram = sockextra_unix_dgram(fd);
+	if (unix_dgram)
+		linux_flags |= LINUX_MSG_DONTWAIT;
 
 #ifdef __NR_socketcall
 	ret = LINUX_SYSCALL_C(cancelable, __NR_socketcall, LINUX_SYS_SENDTO,
@@ -58,8 +68,13 @@ static long sys_sendto_common(int fd, const void* buffer, unsigned long length,
 			linux_flags, fixed, socklen);
 #endif
 
-	if (ret < 0)
+	if (ret < 0) {
 		ret = errno_linux_to_bsd(ret);
+		if (unix_dgram && ret == -EAGAIN)
+			ret = -ENOBUFS;
+		// XNU's error, and its SIGPIPE: Linux raised none (socktables.h)
+		ret = socket_send_failed(fd, ret, flags & BSD_MSG_NOSIGNAL, 0);
+	}
 
 	return ret;
 }

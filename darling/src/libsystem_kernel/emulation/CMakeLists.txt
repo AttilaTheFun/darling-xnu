@@ -126,6 +126,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/common_at.c
 	src/xnu_syscall/bsd/helper/misc/readline.c
 	src/xnu_syscall/bsd/helper/misc/fdpath.c
+	src/xnu_syscall/bsd/helper/misc/dataless.c
 	src/xnu_syscall/bsd/helper/misc/nofile_limit.c
 	src/xnu_syscall/bsd/helper/misc/posix_ipc_name.c
 	src/xnu_syscall/bsd/helper/misc/host_platform.c
@@ -139,7 +140,14 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/sysctl_unspec.c
 	src/xnu_syscall/bsd/helper/misc/sysctl_vm.c
 	src/xnu_syscall/bsd/helper/network/duct.c
+	src/xnu_syscall/bsd/helper/network/ifinfo.c
+	src/xnu_syscall/bsd/helper/network/route.c
+	src/xnu_syscall/bsd/helper/network/rtnetlink.c
+	src/xnu_syscall/bsd/helper/network/sostate.c
+	src/xnu_syscall/bsd/helper/network/sockutil.c
 	src/xnu_syscall/bsd/helper/network/nosigpipe.c
+	src/xnu_syscall/bsd/helper/network/tcpinfo.c
+	src/xnu_syscall/bsd/helper/network/sockextra.c
 
 	src/xnu_syscall/bsd/impl/audit/audit_addr.c
 	src/xnu_syscall/bsd/impl/audit/auditon.c
@@ -167,6 +175,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/fcntl/openat.c
 	src/xnu_syscall/bsd/impl/guarded/change_fdguard_np.c
 	src/xnu_syscall/bsd/impl/guarded/guarded_close_np.c
+	src/xnu_syscall/bsd/impl/guarded/guarded_io_np.c # x86Sim
 	src/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.c
 	src/xnu_syscall/bsd/impl/guarded/guarded_open_np.c
 	src/xnu_syscall/bsd/impl/hfs/stub.c
@@ -181,6 +190,8 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/misc/csops.c
 	src/xnu_syscall/bsd/impl/misc/csrctl.c
 	src/xnu_syscall/bsd/impl/misc/fileport_makefd.c
+	src/xnu_syscall/bsd/impl/misc/x86sim_memfd.c # x86Sim
+	src/xnu_syscall/bsd/impl/misc/x86sim_inotify.c # x86Sim
 	src/xnu_syscall/bsd/impl/misc/fileport_makeport.c
 	src/xnu_syscall/bsd/impl/misc/fsctl.c
 	src/xnu_syscall/bsd/impl/misc/fsgetpath.c
@@ -201,6 +212,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/misc/syscall.c
 	src/xnu_syscall/bsd/impl/misc/sysctl.c
 	src/xnu_syscall/bsd/impl/misc/thread_selfid.c
+	src/xnu_syscall/bsd/impl/misc/thread_selfcounts.c # x86Sim
 	src/xnu_syscall/bsd/impl/misc/thread_selfusage.c
 	src/xnu_syscall/bsd/impl/mman/madvise.c
 	src/xnu_syscall/bsd/impl/mman/mman.c
@@ -216,6 +228,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/network/recvfrom.c
 	src/xnu_syscall/bsd/impl/network/recvmsg.c
 	src/xnu_syscall/bsd/impl/network/sendmsg.c
+	src/xnu_syscall/bsd/impl/network/msg_x.c
 	src/xnu_syscall/bsd/impl/network/sendto.c
 	src/xnu_syscall/bsd/impl/network/setsockopt.c
 	src/xnu_syscall/bsd/impl/network/shutdown.c
@@ -225,6 +238,8 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/process/fork.c
 	src/xnu_syscall/bsd/impl/process/getpriority.c
 	src/xnu_syscall/bsd/impl/process/posix_spawn.c
+	src/xnu_syscall/bsd/impl/process/pid_suspend.c
+	src/xnu_syscall/bsd/impl/process/memorystatus.c
 	src/xnu_syscall/bsd/impl/process/setpriority.c
 	src/xnu_syscall/bsd/impl/process/task_inspect_for_pid.c
 	src/xnu_syscall/bsd/impl/process/task_read_for_pid.c
@@ -300,6 +315,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/unistd/fchmod.c
 	src/xnu_syscall/bsd/impl/unistd/fchmodat.c
 	src/xnu_syscall/bsd/impl/unistd/fchmod_extended.c
+	src/xnu_syscall/bsd/impl/unistd/access_extended.c # x86Sim
 	src/xnu_syscall/bsd/impl/unistd/fchown.c
 	src/xnu_syscall/bsd/impl/unistd/fchownat.c
 	src/xnu_syscall/bsd/impl/unistd/fdatasync.c
@@ -327,9 +343,11 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/unistd/mknod.c
 	src/xnu_syscall/bsd/impl/unistd/mknodat.c
 	src/xnu_syscall/bsd/impl/unistd/pipe.c
+	src/xnu_syscall/bsd/impl/aio/aio.c
 	src/xnu_syscall/bsd/impl/unistd/pread.c
 	src/xnu_syscall/bsd/impl/unistd/preadv.c
 	src/xnu_syscall/bsd/impl/unistd/pwrite.c
+	src/xnu_syscall/bsd/impl/mach/mach_eventlink.c
 	src/xnu_syscall/bsd/impl/unistd/pwritev.c
 	src/xnu_syscall/bsd/impl/unistd/read.c
 	src/xnu_syscall/bsd/impl/unistd/readlink.c
