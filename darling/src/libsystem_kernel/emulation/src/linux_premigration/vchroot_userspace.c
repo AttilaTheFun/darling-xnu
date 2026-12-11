@@ -894,6 +894,12 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 
 			if (len == 2 && input_path[0] == '.' && input_path[1] == '.') // ..
 			{
+				// ".." of a component that does not exist is no directory: a Mac's lookup fails there (ENOENT), it
+				// does not take the name back off the path. Taken off, "missing/.." named the directory above, and
+				// an LLVM tool's response-file check ("@loader_path/../../.." in SwiftPM's link of a test bundle, which
+				// is a file only if one exists there) opened that directory and failed the link: "Is a directory".
+				if (ctxt->unknown_component)
+					return -LINUX_ENOENT;
 #ifdef __aarch64__
 				walk_again = true;
 #endif
