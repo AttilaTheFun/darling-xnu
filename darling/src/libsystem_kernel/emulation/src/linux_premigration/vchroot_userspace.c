@@ -428,6 +428,14 @@ int vchroot_expand(struct vchroot_expand_args* args)
 
 	const char* input_path = args->path;
 
+	// A Mac's kernel takes no path of MAXPATHLEN (1024) bytes or more, its terminating NUL included: ENAMETOOLONG,
+	// which is how a walk that follows symlinks ends at a link to its own directory (the macOS SDK's
+	// Ruby.framework/Versions/2.6/Headers/ruby/ruby -> .). Without the limit clang-stat-cache's walk of the SDK went on
+	// ("ruby/ruby/ruby/...") until a path passed the 4096 bytes its callers copy it into, on their stacks.
+	for (size_t i = 0; input_path[i] != '\0'; i++)
+		if (i == 1023)
+			return -LINUX_ENAMETOOLONG;
+
 	// x86Sim: "/.nofollow/<path>" (Darwin 23+) is <path> resolved without following symlinks (O_NOFOLLOW_ANY).
 	// iOS 27's Foundation builds such paths (NSFileManager moves, nsurlsessiond's download hand-off, mobileassetd);
 	// taken literally they landed in <prefix>/.nofollow/..., a tree nothing else sees (Siri/Spotlight assets never
