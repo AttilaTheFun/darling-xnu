@@ -308,6 +308,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/unistd/close.c
 	src/xnu_syscall/bsd/impl/unistd/dup.c
 	src/xnu_syscall/bsd/impl/unistd/dup2.c
+	src/xnu_syscall/bsd/impl/unistd/dup3.c
 	src/xnu_syscall/bsd/impl/unistd/exit.c
 	src/xnu_syscall/bsd/impl/unistd/faccessat.c
 	src/xnu_syscall/bsd/impl/unistd/fchdir.c
@@ -343,6 +344,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/unistd/mknod.c
 	src/xnu_syscall/bsd/impl/unistd/mknodat.c
 	src/xnu_syscall/bsd/impl/unistd/pipe.c
+	src/xnu_syscall/bsd/impl/unistd/pipe2.c
 	src/xnu_syscall/bsd/impl/aio/aio.c
 	src/xnu_syscall/bsd/impl/unistd/pread.c
 	src/xnu_syscall/bsd/impl/unistd/preadv.c

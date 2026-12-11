@@ -155,6 +155,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup2.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup3.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/exit.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/faccessat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchdir.h>
@@ -190,6 +191,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/mknod.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/mknodat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pipe.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/pipe2.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pread.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pwrite.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pwritev.h>
@@ -343,6 +345,8 @@ void* __bsd_syscall_table[BSD_SYSCALL_TABLE_SIZE] = {
 	[139] = sys_futimes,
 	[142] = sys_gethostuuid,
 	[147] = sys_setsid,
+	[148] = sys_pipe2,
+	[149] = sys_dup3,
 	[151] = sys_getpgid,
 	[153] = sys_pread,
 	[154] = sys_pwrite,
