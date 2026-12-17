@@ -90,7 +90,10 @@ long sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen)
 #else
 		ret = LINUX_SYSCALL(__NR_getsockopt, fd, 1 /* SOL_SOCKET */, 39 /* SO_DOMAIN */, &domain, &dlen);
 #endif
-		if (ret == 0 && domain == 1 /* AF_UNIX */) {
+		// (never the old "euid 0" for a socket whose domain can't be told: refuse)
+		if (ret < 0)
+			return errno_linux_to_bsd(ret);
+		if (domain == 1 /* AF_UNIX */) {
 #ifdef __NR_socketcall
 			ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKOPT, ((long[6]) { fd, 1 /* SOL_SOCKET */, 17 /* SO_PEERCRED */, &peer, &plen, 0 }));
 #else
