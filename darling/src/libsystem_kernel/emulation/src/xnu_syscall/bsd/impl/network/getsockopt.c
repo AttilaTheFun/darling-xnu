@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <sys/errno.h>
+#include <sys/ucred.h>
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -74,6 +75,48 @@ long sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen)
 {
 	int ret, linux_level, linux_optname;
 	long route_ret;
+
+	// juicebox: LOCAL_PEERCRED (SOL_LOCAL 0, option 1) on a Unix socket: the peer's real credentials, from Linux's
+	// SO_PEERCRED, not "euid 0" for everyone (the conversion's old answer). A service that answers only its own user
+	// (rules_applejuice's ajd) could not tell another local user from itself. (Level 0 option 1 is IP_OPTIONS on an IP
+	// socket: only an AF_UNIX one is answered here.)
+	if (level == 0 && optname == 1 /* LOCAL_PEERCRED */) {
+		int domain = 0;
+		unsigned int dlen = sizeof(domain);
+		struct { int pid; unsigned int uid, gid; } peer;
+		unsigned int plen = sizeof(peer);
+#ifdef __NR_socketcall
+		ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKOPT, ((long[6]) { fd, 1 /* SOL_SOCKET */, 39 /* SO_DOMAIN */, &domain, &dlen, 0 }));
+#else
+		ret = LINUX_SYSCALL(__NR_getsockopt, fd, 1 /* SOL_SOCKET */, 39 /* SO_DOMAIN */, &domain, &dlen);
+#endif
+		// (never the old "euid 0" for a socket whose domain can't be told: refuse)
+		if (ret < 0)
+			return errno_linux_to_bsd(ret);
+		if (domain == 1 /* AF_UNIX */) {
+#ifdef __NR_socketcall
+			ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKOPT, ((long[6]) { fd, 1 /* SOL_SOCKET */, 17 /* SO_PEERCRED */, &peer, &plen, 0 }));
+#else
+			ret = LINUX_SYSCALL(__NR_getsockopt, fd, 1 /* SOL_SOCKET */, 17 /* SO_PEERCRED */, &peer, &plen);
+#endif
+			if (ret < 0)
+				return errno_linux_to_bsd(ret);
+			if (optlen == NULL)
+				return -EFAULT;
+			struct xucred c;
+			for (unsigned int i = 0; i < sizeof(c); i++)
+				((char*) &c)[i] = 0;
+			c.cr_version = XUCRED_VERSION;
+			c.cr_uid = peer.uid;
+			c.cr_ngroups = 1;
+			c.cr_groups[0] = peer.gid;
+			if (optval == NULL || *optlen < (int) sizeof(c))
+				return -EINVAL;
+			memcpy(optval, &c, sizeof(c));
+			*optlen = sizeof(c);
+			return 0;
+		}
+	}
 
 	if (ROUTE_SOCKET_ACTIVE() && route_socket_sockopt(fd, 0, level, optname, optval, optlen, &route_ret))
 		return route_ret;
