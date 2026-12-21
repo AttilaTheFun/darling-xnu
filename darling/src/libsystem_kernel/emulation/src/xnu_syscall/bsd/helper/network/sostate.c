@@ -286,6 +286,15 @@ int socket_state(int fd, struct socket_state_4libkqueue* st)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
+	// A socket other than TCP: whether it has a peer is asked before its readiness. Linux reports a stream socket
+	// not yet connected as hung up (TCP_CLOSE); asked the other way round, a connect() completing on another thread
+	// between the two calls made a hang-up from before the connection and a peer from after it, which read as
+	// disconnected: EVFILT_SOCK said NOTE_DISCONNECTED (and READCLOSED, WRITECLOSED) about a live connection, and
+	// Network.framework failed it "Network is down". This way round, a connect in between reads as not yet
+	// connected, which the next look corrects; a hang-up after the peer was seen is one.
+	int is_tcp_socket = linux_tcp_info(fd, &info) == 0;
+	int has_peer = !is_tcp_socket && linux_getpeername(fd) == 0;
+
 	ret = LINUX_SYSCALL(__NR_ppoll, &pfd, 1, &now, NULL, 8);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
@@ -294,7 +303,7 @@ int socket_state(int fd, struct socket_state_4libkqueue* st)
 	st->resets = 0;
 	st->timeouts = 0;
 
-	if (linux_tcp_info(fd, &info) == 0) {
+	if (is_tcp_socket && linux_tcp_info(fd, &info) == 0) {
 		st->state = tcp_state(&info) | SOSTATE_EVCONNINFO;
 		// Linux reports a socket error (sk_err) as POLLERR. A closed TCP socket's is why it closed.
 		if ((pfd.revents & LINUX_POLLERR) && info.state == LINUX_TCP_CLOSE)
@@ -304,7 +313,7 @@ int socket_state(int fd, struct socket_state_4libkqueue* st)
 		// disconnected. A new stream socket hangs up too, but has no peer. Linux doesn't report a shutdown of only
 		// the sending direction: a watched socket's own shutdown() is remembered.
 		st->state = 0;
-		if (linux_getpeername(fd) == 0) {
+		if (has_peer) {
 			if (pfd.revents & LINUX_POLLHUP)
 				st->state = SOSTATE_ISDISCONNECTED | SOSTATE_CANTRCVMORE | SOSTATE_CANTSENDMORE;
 			else
