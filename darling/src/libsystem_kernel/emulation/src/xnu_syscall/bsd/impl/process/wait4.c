@@ -1,4 +1,5 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/process/wait4.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/misc/getrusage.h>
 
 #include <sys/signal.h>
 #include <stddef.h>
@@ -71,6 +72,8 @@ restart:
 	}
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
+	if (ret > 0)
+		rusage_maxrss_to_xnu(rusage);
 
 	if ((*status & 0x7f) != 0x7f) // process terminated
 	{
