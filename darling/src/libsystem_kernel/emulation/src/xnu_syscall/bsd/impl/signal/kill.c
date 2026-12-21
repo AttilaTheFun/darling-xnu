@@ -9,6 +9,8 @@
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/linux_premigration/signal/sigexc.h>
 
+#include <darlingserver/rpc.h>
+
 extern int getpid(void);
 
 long sys_kill(int pid, int signum, int posix)
@@ -34,6 +36,12 @@ long sys_kill(int pid, int signum, int posix)
 	ret = LINUX_SYSCALL(__NR_kill, pid, linux_signum);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
+	else if (linux_signum == LINUX_SIGCONT && pid > 0)
+	{
+		// juicebox: as on XNU, a SIGCONT lets a process spawned to start suspended go, even one that hasn't
+		// reached its start (and been stopped) yet; darlingserver keeps that order (Swift Testing's exit tests)
+		dserver_rpc_sigcont(pid);
+	}
 
 	return ret;
 }
