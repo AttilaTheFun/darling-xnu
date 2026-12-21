@@ -11,6 +11,8 @@ long sys_getrusage(int who, void* rusage)
 	ret = LINUX_SYSCALL(__NR_getrusage, who, rusage);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
+	else
+		rusage_maxrss_to_xnu(rusage);
 
 	return ret;
 }
