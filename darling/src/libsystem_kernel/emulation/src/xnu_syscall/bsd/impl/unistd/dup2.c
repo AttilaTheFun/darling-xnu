@@ -14,6 +14,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 
 extern void kqueue_dup(int oldfd, int newfd);
+extern int darling_fdcheck_close(int fd, const char* how); // close.c (DARLING_FDCHECK)
 
 long sys_dup2(int fd_from, int fd_to)
 {
@@ -28,6 +29,10 @@ long sys_dup2(int fd_from, int fd_to)
 		__simple_kprintf("*** Someone tried to close a guarded FD (%d) via dup2! ***", fd_to);
 		__simple_abort();
 	}
+
+	// (juicebox#179: dup2 over a descriptor of Darling's internals closes it from under its owner)
+	if (fd_from != fd_to && darling_fdcheck_close(fd_to, "dup2"))
+		return -EBADF;
 
 	// what fd_to was, if this replaces it
 	if (fd_from != fd_to)
