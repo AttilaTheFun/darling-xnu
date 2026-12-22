@@ -103,6 +103,32 @@ int darling_fdcheck_close(int fd, const char* how)
 	return fdcheck_mode == 2;
 }
 
+// (juicebox#179, DARLING_FDCHECK) libkqueue's timer filter owns its timerfds: they are closed, or taken out of their
+// kqueue's epoll set, only by it (through __close_for_kqueue_timer and __epoll_ctl_for_kqueue_timer). A timerfd closed
+// or deleted from an epoll set anywhere else in Darling is a stray: the timer it belonged to never fires again.
+__attribute__((noinline))
+void darling_fdcheck_timerfd(int fd, const char* how)
+{
+	if (fdcheck_mode < 0)
+		fdcheck_mode = fdcheck_read_mode();
+	if (fdcheck_mode == 0 || fd < 0)
+		return;
+	char path[48], target[64];
+	__simple_sprintf(path, "/proc/self/fd/%d", fd);
+	long n = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, path, target, sizeof(target) - 1);
+	if (n <= 0)
+		return;
+	target[n] = 0;
+	if (!fdcheck_same(target, "anon_inode:[timerfd]"))
+		return;
+	char line[400];
+	int len = __simple_snprintf(line, sizeof(line), "darling fdcheck: %s(%d) of a timerfd outside libkqueue's timer "
+		"filter: a stray (pid %d; from %p %p %p %p)\n", how, fd, (int) LINUX_SYSCALL0(__NR_getpid),
+		__builtin_return_address(0), __builtin_return_address(1), __builtin_return_address(2), __builtin_return_address(3));
+	if (len > 0)
+		LINUX_SYSCALL(__NR_write, 2, line, len < (int) sizeof(line) ? len : (int) sizeof(line) - 1);
+}
+
 long sys_close(int fd)
 {
 	CANCELATION_POINT();
@@ -163,6 +189,14 @@ long close_internal(int fd)
 // Special variant for libkqueue to avoid recursion into kqueue_close()/kqueue_closed_fd()
 __attribute__((visibility("default")))
 long __close_for_kqueue(int fd)
+{
+	darling_fdcheck_timerfd(fd, "libkqueue close");
+	return close_internal(fd);
+}
+
+// libkqueue's timer filter closing its own timerfd (see darling_fdcheck_timerfd)
+__attribute__((visibility("default")))
+long __close_for_kqueue_timer(int fd)
 {
 	return close_internal(fd);
 }
