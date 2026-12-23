@@ -850,6 +850,17 @@ static bool names_absent(const char* input, struct context* ctxt)
 }
 #endif
 
+// Is there nothing at an absolute path of Linux's?
+static bool host_lacks(const char* path)
+{
+	stat_t st;
+	#ifdef __NR_newfstatat
+		return LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, path, &st, 0) == -LINUX_ENOENT;
+	#else
+		return LINUX_SYSCALL(__NR_fstatat64, LINUX_AT_FDCWD, path, &st, 0) == -LINUX_ENOENT;
+	#endif
+}
+
 static int vchroot_run(const char* input_path, struct context* ctxt)
 {
 	if (ctxt->symlink_depth > MAX_SYMLINK_DEPTH)
@@ -1112,8 +1123,23 @@ names_done: ;
 								ctxt->current_root = prefix_path;
 								ctxt->current_root_len = prefix_path_len;
 							}
+							// ... and one whose target Linux doesn't have but the prefix does: a Darwin program wrote it into
+							// a directory of Linux's, with its own path for the target. Bazel's bazel-out and bazel-bin in a
+							// checkout under /Volumes/SystemRoot are such links, to /Users/<name>/Library/Caches/bazel/...
+							else if (link[0] == '/' && ctxt->current_root_len == 0 && strncmp(link, "/proc", 5) != 0 &&
+								host_lacks(link)) {
+								ctxt->current_root = prefix_path;
+								ctxt->current_root_len = prefix_path_len;
+								rv = vchroot_run(link, ctxt);
+								if (rv == 0 && !ctxt->unknown_component)
+									goto link_followed;
+								ctxt->current_root = "";
+								ctxt->current_root_len = 0;
+								ctxt->unknown_component = false;
+							}
 
 							rv = vchroot_run(link, ctxt);
+link_followed:
 #ifdef __aarch64__
 							walk_again = true;
 #endif
