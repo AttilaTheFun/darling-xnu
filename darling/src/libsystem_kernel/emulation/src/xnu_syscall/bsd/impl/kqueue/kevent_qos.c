@@ -978,6 +978,10 @@ extern void __simple_fprintf(int fd, const char* format, ...);
 #define WL_EVENTS 64
 // (a dispatch_sync that found no entry got ENOMEM, on which libdispatch stops the process)
 #define WL_WAITERS 4096
+// macOS 27's libdispatch sets this bit, in no published header, on the NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_OWNER it
+// makes for a thread that owns an inner queue of the workloop's, found in that queue's state. That thread may not own
+// the workloop, nor have waited for it yet: it is told of for its priority alone, and nothing is handed to it.
+#define NOTE_WL_INNER_OWNER 0x200
 
 struct wl_batch
 {
@@ -1277,7 +1281,7 @@ static bool wl_stale(struct workloop* wl, struct kevent_qos_s* ch)
 		uint64_t value = __atomic_load_n(addr, __ATOMIC_ACQUIRE);
 		stale = ((value ^ ch->ext[EV_EXTIDX_WL_VALUE]) & ch->ext[EV_EXTIDX_WL_MASK]) != 0;
 		ch->ext[EV_EXTIDX_WL_VALUE] = value;
-		if (!stale && (ch->fflags & NOTE_WL_DISCOVER_OWNER) && wl_port_mask(value) != 0)
+		if (!stale && (ch->fflags & NOTE_WL_DISCOVER_OWNER) && !(ch->fflags & NOTE_WL_INNER_OWNER) && wl_port_mask(value) != 0)
 			new_owner = wl_port_mask(value);
 	}
 	if ((ch->fflags & NOTE_WL_END_OWNERSHIP) && new_owner == wl_self())
@@ -1306,6 +1310,12 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 		err = (ch->fflags & NOTE_WL_IGNORE_ESTALE) ? 0 : ESTALE;
 		// ending ownership may let a pending thread request run
 		request = wl_bind_locked(wl);
+	}
+	else if (cmd == NOTE_WL_SYNC_WAKE && (ch->fflags & NOTE_WL_INNER_OWNER))
+	{
+		// Not a wake. It was taken for one: the thread's own wait for the workloop, made next, came back at once while
+		// another thread still owned it. Both ran, both unlocked, and the queue stood still for good, or libdispatch
+		// stopped the process (logd did, and with it everything that logs. tools/calls/workloop-sync.c in juicebox)
 	}
 	else if (cmd == NOTE_WL_THREAD_REQUEST)
 	{
