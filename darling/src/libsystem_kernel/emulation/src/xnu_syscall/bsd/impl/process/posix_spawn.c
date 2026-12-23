@@ -1,3 +1,4 @@
+#include <darling/emulation/xnu_syscall/bsd/impl/misc/fileport_makefd.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/process/posix_spawn.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/dataless.h> // x86Sim
 
@@ -65,6 +66,7 @@ extern kern_return_t mach_port_deallocate(mach_port_t task, mach_port_t name);
 // Layout of [xnu]/bsd/sys/spawn_internal.h
 #define PSPA_SPECIAL 0
 #define PSPA_EXCEPTION 1 // (juicebox: exception ports)
+#define PSPA_AU_SESSION 2
 #define PSPA_IMP_WATCHPORTS 3
 #define PSPA_REGISTERED_PORTS 4
 
@@ -146,6 +148,9 @@ static int spawn_set_ports(struct spawn_port_actions* acts, bool registered, str
 				break;
 			case PSPA_EXCEPTION: // (juicebox: exception ports) spawn_set_exc_ports
 				break;
+			case PSPA_AU_SESSION:
+				// the child's audit session: juicebox's applehost, which keeps the sessions, puts it there (audit_spawn)
+				break;
 			case PSPA_IMP_WATCHPORTS:
 				// importance (priority) donation only; nothing to emulate
 				break;
@@ -224,6 +229,52 @@ static void spawn_restore_ports(const struct spawn_saved_port* saved, int nsaved
 	}
 }
 
+// posix_spawn_file_actions_add_fileportdup2_np: the child gets a descriptor from one of the parent's Mach ports (the
+// simulator's `simctl spawn` hands on its caller's output this way). Port names don't survive fork, so the parent makes
+// the descriptors before it, closed on exec, one per such action in `fds` (-1 for the others). 0, or a negative error.
+static int spawn_open_fileports(const struct _posix_spawn_args_desc* desc, int* fds, int count)
+{
+	int i;
+	for (i = 0; i < count; i++)
+		fds[i] = -1;
+	for (i = 0; i < count; i++)
+	{
+		const struct xnu__psfa_action* act = &desc->factp->psfa_act_acts[i];
+		if (act->psfaa_type != XNU_PSFA_FILEPORT_DUP2)
+			continue;
+		int fd = sys_fileport_makefd(act->psfaa_fileport);
+		if (fd < 0)
+			return fd;
+		fds[i] = fd;
+	}
+	return 0;
+}
+
+static void spawn_close_fileports(int* fds, int count)
+{
+	for (int i = 0; i < count; i++)
+		if (fds[i] >= 0)
+		{
+			close_internal(fds[i]);
+			fds[i] = -1;
+		}
+}
+
+// Action `now` is about to replace or close descriptor `number`: a later action's descriptor with that number moves.
+static int spawn_move_fileport(int* fds, int count, int now, int number)
+{
+	for (int i = now + 1; i < count; i++)
+		if (fds[i] >= 0 && fds[i] == number)
+		{
+			int fd = sys_dup(number);
+			if (fd < 0)
+				return fd;
+			sys_fcntl_nocancel(fd, F_SETFD, FD_CLOEXEC);
+			fds[i] = fd;
+		}
+	return 0;
+}
+
 long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_desc* desc,
 		char** argvp, char** envp)
 {
@@ -234,13 +285,25 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
 	int nsaved_ports = 0;
 	struct spawn_saved_exc saved_exc[SPAWN_SAVED_EXC]; // (juicebox: exception ports)
 	int nsaved_exc = 0;
+	int nfileports = desc && desc->factp ? desc->factp->psfa_act_count : 0;
+	int* fileports = __builtin_alloca((nfileports + 1) * sizeof(int));
+
+	ret = spawn_open_fileports(desc, fileports, nfileports);
+	if (ret < 0)
+	{
+		spawn_close_fileports(fileports, nfileports);
+		return ret;
+	}
 
 	if (desc && desc->attrp && desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC)
 		goto no_fork;
 
 	ret = LINUX_SYSCALL(__NR_pipe2, pipe, LINUX_O_CLOEXEC);
 	if (ret < 0)
+	{
+		spawn_close_fileports(fileports, nfileports);
 		return ret;
+	}
 
 	// we don't want to call user atfork callbacks, but we *do* want to call most
 	// libsystem atfork callbacks to set up the environment for some of the calls we need
@@ -428,7 +491,11 @@ no_fork:
 
 				act = &desc->factp->psfa_act_acts[i];
 
-				if (act->psfaa_filedes == pipe[1] || (act->psfaa_type == XNU_PSFA_DUP2 && act->psfaa_dup2args.psfad_newfiledes == pipe[1]))
+				bool dup2s = act->psfaa_type == XNU_PSFA_DUP2 || act->psfaa_type == XNU_PSFA_FILEPORT_DUP2;
+
+				// (a file port's name isn't a descriptor)
+				if ((act->psfaa_type != XNU_PSFA_FILEPORT_DUP2 && act->psfaa_filedes == pipe[1])
+					|| (dup2s && act->psfaa_dup2args.psfad_newfiledes == pipe[1]))
 				{
 					ret = sys_dup(pipe[1]);
 					if (ret < 0)
@@ -438,8 +505,27 @@ no_fork:
 					pipe[1] = ret;
 				}
 
+				if (dup2s || act->psfaa_type == XNU_PSFA_OPEN || act->psfaa_type == XNU_PSFA_CLOSE)
+				{
+					ret = spawn_move_fileport(fileports, nfileports, i,
+						dup2s ? act->psfaa_dup2args.psfad_newfiledes : act->psfaa_filedes);
+					if (ret < 0)
+						goto fail;
+				}
+
 				switch (act->psfaa_type)
 				{
+					case XNU_PSFA_FILEPORT_DUP2:
+						ret = sys_dup2(fileports[i], act->psfaa_dup2args.psfad_newfiledes);
+						if (ret < 0)
+							goto fail;
+						if (fileports[i] == act->psfaa_dup2args.psfad_newfiledes)
+							sys_fcntl_nocancel(fileports[i], F_SETFD, 0); // (it already has the number: only kept)
+						else
+							close_internal(fileports[i]);
+						fileports[i] = -1;
+						break;
+
 					case XNU_PSFA_CLOSE:
 						//__simple_kprintf("closing %d\n", act->psfaa_filedes);
 						ret = close_internal(act->psfaa_filedes);
@@ -561,6 +647,7 @@ fail:
 		if (desc && desc->attrp && desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC)
 		{
 			// no_fork case
+			spawn_close_fileports(fileports, nfileports);
 			ret = errno_linux_to_bsd(ret);
 			return ret;
 		}
@@ -578,6 +665,7 @@ fail:
 
 		// close the writing side
 		close_internal(pipe[1]);
+		spawn_close_fileports(fileports, nfileports);
 
 		if (nsaved_ports > 0)
 			spawn_restore_ports(saved_ports, nsaved_ports);
