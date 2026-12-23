@@ -4,6 +4,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h> // x86Sim
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
 
@@ -36,6 +37,7 @@ long sys_fstat(int fd, struct stat* stat)
 		return errno_linux_to_bsd(ret);
 
 	bpf_fstat_fixup(fd, &lstat);
+	stat_unique_file_id(fd, "", LINUX_AT_EMPTY_PATH, &lstat);
 	stat_linux_to_bsd(&lstat, stat);
 
 	return 0;
@@ -56,6 +58,7 @@ long sys_fstat64(int fd, darling_stat64_t* stat)
 		return errno_linux_to_bsd(ret);
 
 	bpf_fstat_fixup(fd, &lstat);
+	stat_unique_file_id(fd, "", LINUX_AT_EMPTY_PATH, &lstat);
 	stat_linux_to_bsd64(&lstat, stat);
 	stat_set_flags64(stat, x86sim_bsdflags_get_fd(fd)); // x86Sim: chflags flags
 

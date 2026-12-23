@@ -338,6 +338,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 		(options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0);
 	if (rv < 0)
 		return errno_linux_to_bsd(rv);
+	stat_unique_file_id(vc.dfd, vc.path, (options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0, &lst);
 
 	objfd = LINUX_SYSCALL(__NR_openat, vc.dfd, vc.path,
 		LINUX_O_PATH | LINUX_O_CLOEXEC | ((options & FSOPT_NOFOLLOW) ? LINUX_O_NOFOLLOW : 0), 0);
@@ -345,6 +346,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 	rv = LINUX_SYSCALL(__NR_fstat, fd, &lst);
 	if (rv < 0)
 		return errno_linux_to_bsd(rv);
+	stat_unique_file_id(fd, "", LINUX_AT_EMPTY_PATH, &lst);
 	objfd = sys_dup(fd);
 #endif
 

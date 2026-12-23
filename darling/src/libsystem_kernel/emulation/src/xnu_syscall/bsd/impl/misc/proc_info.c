@@ -1138,6 +1138,8 @@ static long _proc_pidfdinfo_vnodepath(int32_t pid, int fd, void* buffer, int32_t
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
+	stat_unique_file_id(procpath.dfd, procpath.path, 0, &st); // the same as stat's (fuser compares them)
+
 	ret = vchroot_unexpand(&uargs);
 	if (ret != 0)
 		return ret;

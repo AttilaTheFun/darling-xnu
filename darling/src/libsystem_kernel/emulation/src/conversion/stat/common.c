@@ -9,10 +9,51 @@
 
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/conversion/stat/dev.h>
+#include <darling/emulation/common/base.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getegid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
+
+#define AT_HANDLE_FID 0x200 // Linux 6.5; 6.6 for an overlay (before: no handle, and the inode's number as it is)
+enum { FILEID_INO32_GEN = 1, OVL_FILEID_V1 = 0xf8 };
+
+// Linux's struct file_handle, with room for the largest one
+struct unique_file_handle
+{
+	unsigned int handle_bytes;
+	int handle_type;
+	unsigned int handle[32]; // MAX_HANDLE_SZ (128 bytes)
+};
+
+void stat_unique_file_id(int dfd, const char* path, int linux_flags, struct linux_stat* lstat)
+{
+	if (!S_ISREG(lstat->st_mode) || lstat->st_ino > 0xffffffffull)
+		return;
+
+	struct unique_file_handle handle;
+	int mount_id;
+	handle.handle_bytes = sizeof(handle.handle);
+	// (name_to_handle_at doesn't follow a symbolic link unless told to, the opposite of newfstatat. AT_HANDLE_FID: only to
+	// tell files apart, never to open one: an overlay, which the Mac's root is, makes no other kind)
+	int flags = AT_HANDLE_FID | (linux_flags & LINUX_AT_EMPTY_PATH) | ((linux_flags & LINUX_AT_SYMLINK_NOFOLLOW) ? 0 : LINUX_AT_SYMLINK_FOLLOW);
+	if (LINUX_SYSCALL(__NR_name_to_handle_at, dfd, path, &handle, &mount_id, flags) < 0)
+		return;
+	const unsigned int* ino_and_generation;
+	if (handle.handle_type == FILEID_INO32_GEN && handle.handle_bytes == 8)
+		ino_and_generation = handle.handle; // ext4's own
+	// an overlay's, around its layer's: 3 bytes of padding, its header (version, magic, length, flags, the layer's
+	// handle's type, the layer's UUID: 21 bytes), then the layer's handle
+	else if (handle.handle_type == OVL_FILEID_V1 && handle.handle_bytes == 32 && ((const unsigned char*) handle.handle)[7] == FILEID_INO32_GEN)
+		ino_and_generation = handle.handle + 6;
+	else
+		return;
+	if (ino_and_generation[0] != (unsigned int) lstat->st_ino)
+		return;
+	lstat->st_ino |= (unsigned long long) (ino_and_generation[1] & 0x1fffff) << 32;
+}
 
 void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
 {

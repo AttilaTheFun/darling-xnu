@@ -120,6 +120,15 @@ struct linux_stat {
 
 #endif
 
+// The file ID a Mac reports for a regular file (st_ino, ATTR_CMN_FILEID): APFS never gives a file ID out twice, but ext4
+// gives a removed file's inode number to the next file it makes. A program that tells files apart by (st_dev, st_ino) then
+// takes the new file for the old one: clang, whose module files another process had replaced, said that a module "is
+// defined in both" the same path twice. So the inode's generation (what NFS file handles tell the two apart by) goes
+// above the number: 21 bits, for 53 in all, which a double (JavaScript's numbers) holds exactly. Directories and other
+// kinds keep their number, as do file systems whose handles aren't ext4's (tmpfs doesn't reuse numbers).
+// Changes lstat->st_ino. (dfd, path, flags) as newfstatat's; an empty path with LINUX_AT_EMPTY_PATH names dfd itself.
+void stat_unique_file_id(int dfd, const char* path, int linux_flags, struct linux_stat* lstat);
+
 // The layout of struct statfs without 64-bit inodes (statfs, fstatfs, getfsstat): short and long fields, names
 // limited to MFSNAMELEN / MNAMELEN (90) bytes. The non-$INODE64 entry points fill it in every process; `long` is
 // 4 bytes in a 32-bit process (272 bytes in all) and 8 in a 64-bit one (336 bytes).
