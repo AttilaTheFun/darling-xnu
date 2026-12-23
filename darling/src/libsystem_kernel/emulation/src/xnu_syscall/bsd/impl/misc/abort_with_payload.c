@@ -4,6 +4,7 @@
 #include <sys/errno.h>
 
 #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
@@ -15,7 +16,9 @@ long sys_abort_with_payload(unsigned int reason_namespace, unsigned long long re
 	// handler can run. Then ensure the process actually terminates — caller
 	// (dyld's abort_with_payload_wrapper) treats this as __noreturn__ and
 	// emits `brk #1` if we ever return.
-	sys_kill(0, SIGABRT, 1);
+	// (this process only: kill(0) is its whole process group, and a program that dyld gave up on took the shell that
+	// had started it along, and in juicebox's CI the agent that runs the commands, which then hung)
+	sys_kill(sys_getpid(), SIGABRT, 1);
 	LINUX_SYSCALL1(__NR_exit_group, 128 + SIGABRT);
 	__builtin_unreachable();
 }
