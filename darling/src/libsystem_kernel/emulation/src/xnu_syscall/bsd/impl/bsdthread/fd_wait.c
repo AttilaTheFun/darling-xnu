@@ -67,7 +67,9 @@ long fd_wait_syscall(bool cancelable, int fd, long a2, long a3, long a4, long a5
 {
 	static volatile uint8_t never;
 	uint64_t* entry = NULL;
+	int turn = 0;
 
+again:
 	// (before libpthread has registered there is no slot to keep the ID in, nor a second thread)
 	if (fd >= 0 && bsdthread_registered())
 		entry = wait_begin(fd, current_tid((uint32_t*) bsdthread_cancel_marked_slot()));
@@ -76,13 +78,22 @@ long fd_wait_syscall(bool cancelable, int fd, long a2, long a3, long a4, long a5
 		return cancelable ? pthread_cancelable_syscall_restart(fd, a2, a3, a4, a5, a6, nr)
 				: linux_syscall(fd, a2, a3, a4, a5, a6, nr);
 
+	// Being closed: after the close, then. What the number is can't be told before: Linux may have closed it already and
+	// given it to a new file, which this call may be for (an EBADF here failed reads of files just opened). Afterwards
+	// the call itself says EBADF, or reads the new file. Not for ever: the close may be what this very thread was
+	// doing, in a signal's handler now.
 	const uint32_t* closing = rows[fd % ROWS].closing;
-	for (int i = 0; i < ROW_CLOSING; i++)
+	for (int i = 0; i < ROW_CLOSING && turn < 120; i++)
 	{
 		if (__atomic_load_n(&closing[i], __ATOMIC_SEQ_CST) == (uint32_t) fd + 1u)
 		{
 			__atomic_store_n(entry, 0, __ATOMIC_SEQ_CST);
-			return -LINUX_EBADF;
+			struct { long sec, nsec; } pause = { 0, 1000000 };
+			if (turn++ < 20)
+				LINUX_SYSCALL0(__NR_sched_yield);
+			else
+				LINUX_SYSCALL(__NR_nanosleep, &pause, NULL);
+			goto again;
 		}
 	}
 
