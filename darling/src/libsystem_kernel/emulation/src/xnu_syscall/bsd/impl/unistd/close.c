@@ -132,6 +132,12 @@ long sys_close_nocancel(int fd)
 	if (darling_fdcheck_close(fd, "close"))
 		return -EBADF;
 
+	// The descriptor's knotes go while it is still open, as in XNU, whose close takes them with the number. They went
+	// after the close: by then another thread could have been given the number, for a file of its own, and watched it
+	// with kevent, and that new knote was deleted. Its event never came (juicebox#179: Swift's Subprocess, stopping at a
+	// program's exit, waited for ever for the thread it had told to end by a pipe).
+	kqueue_closed_fd(fd);
+
 	uint32_t* closing = fd_wait_closing(fd);
 
 	socket_tables_close(fd);
@@ -145,8 +151,6 @@ long sys_close_nocancel(int fd)
 	fd_wait_closed(closing);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
-	else
-		kqueue_closed_fd(fd);
 
 	return ret;
 }
