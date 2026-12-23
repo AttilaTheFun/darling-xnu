@@ -28,7 +28,14 @@
 #include <darling/mldr/elfcalls/dthreads.h>
 #include <darling/emulation/common/tsd.h>
 
-#define WQ_MAX_THREADS	64
+// XNU's limits (bsd/pthread/workqueue_internal.h): 512 threads in all, of which 64 constrained. With 64 in all, a
+// process whose 64 threads waited (Nimbus' tests: some in Process.waitUntilExit, some in semaphores and sockets) had
+// none left for the overcommit queues that would have woken them, and stood still for good.
+#define WQ_MAX_THREADS	512
+#define WQ_MAX_CONSTRAINED_THREADS	64
+// requests that wait for a thread, and event manager batches that wait for the manager
+#define WQ_PEND_MAX	512
+#define WQ_MGR_PEND_MAX	64
 extern void wq_dbg_line(const char* what, long a, long b, long c); // x86Sim debug (kevent_qos.c)
 
 #define WQOPS_QUEUE_ADD 1
@@ -68,13 +75,11 @@ extern void wq_dbg_line(const char* what, long a, long b, long c); // x86Sim deb
 
 #define WORKQ_EXIT_THREAD_NKEVENT (-1)
 
-static int workq_sem = WQ_MAX_THREADS; // max 64 threads in use
+static int workq_sem = WQ_MAX_THREADS; // threads that may still be put to use
 // x86Sim: constrained (not overcommit / kevent / workloop / event manager) threads in use, see wq_spawn
-static int workq_constrained_sem = WQ_MAX_THREADS;
+static int workq_constrained_sem = WQ_MAX_CONSTRAINED_THREADS;
 static os_unfair_lock workq_parked_lock = OS_UNFAIR_LOCK_INIT;
 // static int workq_parked_threads = 0; // num spawned, but unused threads
-static int workq_parked[WQ_MAX_THREADS];
-static int workq_parked_prio[WQ_MAX_THREADS];
 
 TAILQ_HEAD(tailhead, parked_thread) workq_parked_head = TAILQ_HEAD_INITIALIZER(workq_parked_head);
 
@@ -123,7 +128,7 @@ static struct wq_kevent_data* wq_event_pending = NULL;
 // was started on it while the first still ran. Maps makes some 500 workloops as it starts: two threads then
 // drained one workloop's batch, which by then held the first one's returned cancellation of a workloop
 // already disposed of, and libdispatch stopped the process ("resurrection of an object").
-#define WQ_INFLIGHT_MAX (WQ_MAX_THREADS * 9)
+#define WQ_INFLIGHT_MAX (WQ_MAX_THREADS + WQ_PEND_MAX)
 static struct wq_kevent_data* wq_events_inflight[WQ_INFLIGHT_MAX];
 static libsimple_lock_t wq_events_inflight_lock = LIBSIMPLE_LOCK_INITIALIZER;
 
@@ -226,7 +231,7 @@ static void wq_cap_init(void)
 	extern bool darling_x86sim_arm64;
 	static int capped;
 	if (darling_x86sim_arm64 && !__atomic_exchange_n(&capped, 1, __ATOMIC_ACQ_REL))
-		__atomic_fetch_sub(&workq_constrained_sem, WQ_MAX_THREADS - 24, __ATOMIC_ACQ_REL);
+		__atomic_fetch_sub(&workq_constrained_sem, WQ_MAX_CONSTRAINED_THREADS - 24, __ATOMIC_ACQ_REL);
 }
 
 static int sem_trydown(int* sem)
@@ -247,7 +252,7 @@ static void wq_start_one(int flags, struct wq_kevent_data* wq_event);
 // pool was waiting for: geod again sat with 24 workers in futex waits and Maps' main thread black for good (Speed 17
 // run fb). A worker whose run ends, and every new request, start queued ones while a constrained slot is free.
 static libsimple_lock_t wq_cpend_lock = LIBSIMPLE_LOCK_INITIALIZER;
-static int wq_cpend_flags[WQ_MAX_THREADS * 4];
+static int wq_cpend_flags[WQ_MAX_CONSTRAINED_THREADS * 4];
 static int wq_cpend_n = 0;
 
 static void wq_cpend_drain(void)
@@ -279,7 +284,7 @@ static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
 	// ~20 MB) get at most 24 constrained workqueue threads instead of 64: a slow JIT let backlogs grow
 	// launchd_sim to 66 threads and the boot past its memory budget.
 	// Speed 15: the cap covers constrained requests only, as XNU's constrained pool does. Overcommit, kevent,
-	// workloop and event manager requests (XPC replies, dispatch_sync wakeups, serial queues) keep the 64 thread
+	// workloop and event manager requests (XPC replies, dispatch_sync wakeups, serial queues) keep the whole
 	// limit. With them under the cap too, the requester (here blocking in sem_down, where XNU queues the request)
 	// deadlocked once 24 workers sat in synchronous XPC waits whose replies needed one more thread: geod at Maps'
 	// first open (its main thread waits in GEOConfigGetDictionary), black for ~60 s.
@@ -308,14 +313,14 @@ static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
 	}
 }
 
-// A thread request made while all 64 threads are in use is queued here, as XNU queues it, and started when a worker
+// A thread request made while all threads are in use is queued here, as XNU queues it, and started when a worker
 // parks. Blocking the requester in sem_down (as this did) deadlocks when the workers wait for something the requester
 // holds: SpringBoard's main thread, holding FrontBoard's process bootstrap lock, asked for a thread (dispatch_async,
 // through kevent_id, a request that carries its events) while 60 workers waited for that lock; it never ran again
 // and no app could come to the front. (A request's events are the workqueue's own allocation, kept until a thread
 // takes them, as the event manager's pending ones are.)
 static libsimple_lock_t wq_pend_lock = LIBSIMPLE_LOCK_INITIALIZER;
-static struct { int flags; struct wq_kevent_data* event; } wq_pend[WQ_MAX_THREADS * 8];
+static struct { int flags; struct wq_kevent_data* event; } wq_pend[WQ_PEND_MAX];
 static int wq_pend_n = 0;
 
 static void wq_start_one_slot(int flags, struct wq_kevent_data* wq_event);
@@ -427,7 +432,7 @@ static void wq_start_one_slot(int flags, struct wq_kevent_data* wq_event)
 static libsimple_lock_t wq_mgr_lock = LIBSIMPLE_LOCK_INITIALIZER;
 static bool wq_mgr_active = false;
 static bool wq_mgr_pending_plain = false;
-static struct wq_kevent_data* wq_mgr_pending_kevent[WQ_MAX_THREADS];
+static struct wq_kevent_data* wq_mgr_pending_kevent[WQ_MGR_PEND_MAX];
 static int wq_mgr_npending_kevent = 0;
 
 static bool wq_mgr_claim(struct wq_kevent_data* wq_event)
@@ -438,7 +443,7 @@ static bool wq_mgr_claim(struct wq_kevent_data* wq_event)
 		claimed = wq_mgr_active = true;
 	else if (wq_event == NULL)
 		wq_mgr_pending_plain = true;
-	else if (wq_mgr_npending_kevent < WQ_MAX_THREADS)
+	else if (wq_mgr_npending_kevent < WQ_MGR_PEND_MAX)
 		wq_mgr_pending_kevent[wq_mgr_npending_kevent++] = wq_event;
 	else
 	{
