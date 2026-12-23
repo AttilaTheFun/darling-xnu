@@ -810,8 +810,13 @@ extern void __simple_fprintf(int fd, const char* format, ...);
 // stops the process on that (_dispatch_event_loop_poke, "unexpected error from kernel"). An entry that is not
 // touched costs no memory.
 #define WL_MAX 2048
+// The most events a servicer is started with (what is over stays queued for the next). The queue itself has no limit,
+// as XNU's has none: an event that found it full was dropped, and its knote, disabled until libdispatch answers the
+// event, never fired again. 90 processes killed at once were enough for launchd's to overflow, and every lookup in the
+// user's session then waited for ever.
 #define WL_EVENTS 64
-#define WL_WAITERS 64
+// (a dispatch_sync that found no entry got ENOMEM, on which libdispatch stops the process)
+#define WL_WAITERS 4096
 
 struct wl_batch
 {
@@ -834,8 +839,8 @@ struct workloop
 	// cleared by NOTE_WL_END_OWNERSHIP from that thread. No servicer runs while set.
 	uint32_t owner;
 	struct kevent_qos_s request;
-	int npending;
-	struct kevent_qos_s pending[WL_EVENTS];
+	int npending, pending_room;
+	struct kevent_qos_s* pending; // grown as needed (wl_room_locked); kept when the entry is taken for another id
 	struct wq_kevent_data data;
 	struct wl_batch batch;
 };
@@ -850,6 +855,7 @@ struct wl_waiter
 
 static struct workloop wl_table[WL_MAX];
 static struct wl_waiter wl_waiters[WL_WAITERS];
+static int wl_waiters_top; // no entry from here on has been used
 static libsimple_lock_t wl_lock = LIBSIMPLE_LOCK_INITIALIZER;
 static int wl_log_fd = -1;
 
@@ -919,11 +925,47 @@ static struct workloop* wl_get_locked(uint64_t id)
 	return free_slot;
 }
 
+// Room for `more` queued events; false if out of memory
+static bool wl_room_locked(struct workloop* wl, int more)
+{
+	int room = wl->pending_room ? wl->pending_room : WL_EVENTS;
+	struct kevent_qos_s* pending;
+
+	if (wl->npending + more <= wl->pending_room)
+		return true;
+	while (room < wl->npending + more)
+		room *= 2;
+	pending = wq_qos_mmap(room * sizeof(*pending));
+	if (pending == NULL)
+	{
+		WLLOG("workloop 0x%llx: no memory for %d events\n", (unsigned long long) wl->id, room);
+		return false;
+	}
+	if (wl->pending != NULL)
+	{
+		memmove(pending, wl->pending, wl->npending * sizeof(*pending));
+		sys_munmap(wl->pending, wl->pending_room * sizeof(*pending));
+	}
+	wl->pending = pending;
+	wl->pending_room = room;
+	return true;
+}
+
+// The first `n` queued events, moved to `events`
+static void wl_take_locked(struct workloop* wl, struct kevent_qos_s* events, int n)
+{
+	if (n == 0)
+		return;
+	memmove(events, wl->pending, n * sizeof(struct kevent_qos_s));
+	memmove(wl->pending, &wl->pending[n], (wl->npending - n) * sizeof(struct kevent_qos_s));
+	wl->npending -= n;
+}
+
 // Called with wl_lock held. Returns true if the caller must request the thread
 // (after unlocking) with wl_request_thread.
 static bool wl_bind_locked(struct workloop* wl)
 {
-	int n = 0;
+	int n = 0, queued;
 	bool deliver_request = wl->has_request && wl->request_active;
 
 	// x86Sim: no servicer while a thread owns the workloop (XNU kqworkloop_wakeup)
@@ -938,9 +980,9 @@ static bool wl_bind_locked(struct workloop* wl)
 		ev->flags &= ~(EV_ADD | EV_DELETE | EV_ERROR | EV_RECEIPT);
 		ev->data = 0;
 	}
-	memmove(&wl->batch.events[n], wl->pending, wl->npending * sizeof(struct kevent_qos_s));
-	n += wl->npending;
-	wl->npending = 0;
+	queued = wl->npending < WL_EVENTS ? wl->npending : WL_EVENTS;
+	wl_take_locked(wl, &wl->batch.events[n], queued);
+	n += queued;
 
 	wl->batch.id = wl->id;
 	wl->data = (struct wq_kevent_data) {
@@ -996,10 +1038,8 @@ static void wl_post_event(uint64_t id, const struct kevent_qos_s* ev)
 	wl = wl_get_locked(id);
 	if (wl != NULL)
 	{
-		if (wl->npending < WL_EVENTS)
+		if (wl_room_locked(wl, 1))
 			wl->pending[wl->npending++] = *ev;
-		else
-			WLLOG("workloop 0x%llx: event queue full\n", (unsigned long long) id);
 		request = wl_bind_locked(wl);
 	}
 	libsimple_lock_unlock(&wl_lock);
@@ -1013,7 +1053,7 @@ static void wl_returned(struct wq_kevent_data* data)
 {
 	struct workloop* wl = (struct workloop*) ((char*) data - offsetof(struct workloop, data));
 	int n = data->nevents, nerr = 0;
-	struct kevent_qos_s errors[WL_EVENTS];
+	struct kevent_qos_s errors[WL_EVENTS + 1]; // (as many as a batch has events, the request's among them)
 	bool request;
 
 	WLTRACE("return 0x%llx: %d changes\n", (unsigned long long) wl->id, n);
@@ -1021,7 +1061,7 @@ static void wl_returned(struct wq_kevent_data* data)
 	// their errors back to it, e.g. an ESTALE "leave" that libdispatch then redrives. They
 	// were dropped, and the first error also stopped the remaining changes.
 	if (n > 0)
-		nerr = sys_kevent_id(wl->id, data->events, n < WL_EVENTS ? n : WL_EVENTS, errors, WL_EVENTS, NULL, NULL,
+		nerr = sys_kevent_id(wl->id, data->events, n < WL_EVENTS + 1 ? n : WL_EVENTS + 1, errors, WL_EVENTS + 1, NULL, NULL,
 			KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_ERROR_EVENTS);
 	if (nerr < 0)
 		nerr = 0;
@@ -1038,10 +1078,8 @@ static void wl_returned(struct wq_kevent_data* data)
 	// the servicer is never the owner (XNU kqueue_threadreq_bind)
 	if (wl->owner == wl_self())
 		wl->owner = 0;
-	if (nerr > 0)
+	if (nerr > 0 && wl_room_locked(wl, nerr))
 	{
-		if (nerr > WL_EVENTS - wl->npending)
-			nerr = WL_EVENTS - wl->npending;
 		memmove(&wl->pending[nerr], wl->pending, wl->npending * sizeof(struct kevent_qos_s));
 		memmove(wl->pending, errors, nerr * sizeof(struct kevent_qos_s));
 		wl->npending += nerr;
@@ -1122,7 +1160,7 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 	else if (cmd == NOTE_WL_SYNC_WAIT || cmd == NOTE_WL_SYNC_WAKE)
 	{
 		struct wl_waiter* w = NULL;
-		for (i = 0; i < WL_WAITERS; i++)
+		for (i = 0; i < wl_waiters_top; i++)
 		{
 			if (wl_waiters[i].used && !wl_waiters[i].deleted && wl_waiters[i].workloop == id && wl_waiters[i].ident == ch->ident)
 			{
@@ -1136,6 +1174,8 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 			if (i < WL_WAITERS)
 			{
 				w = &wl_waiters[i];
+				if (i >= wl_waiters_top)
+					wl_waiters_top = i + 1;
 				*w = (struct wl_waiter) { .workloop = id, .ident = ch->ident, .used = true };
 			}
 			else
@@ -1259,9 +1299,7 @@ long sys_kevent_id(unsigned long long id, const struct kevent_qos_s *changelist,
 		if (wl != NULL && wl->npending > 0)
 		{
 			int n = wl->npending < nevents - nout ? wl->npending : nevents - nout;
-			memmove(&eventlist[nout], wl->pending, n * sizeof(struct kevent_qos_s));
-			memmove(wl->pending, &wl->pending[n], (wl->npending - n) * sizeof(struct kevent_qos_s));
-			wl->npending -= n;
+			wl_take_locked(wl, &eventlist[nout], n);
 			nout += n;
 		}
 		libsimple_lock_unlock(&wl_lock);
