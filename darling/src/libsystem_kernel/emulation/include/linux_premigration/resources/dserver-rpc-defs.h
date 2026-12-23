@@ -75,11 +75,25 @@ struct linux_sockaddr_un {
 
 #define dserver_rpc_hooks_memcpy memcpy
 
+// The server's socket is its owner's alone, and Linux checks that for every message, with the user files are opened as: the
+// Mac's user, while a file call is served for one (applehost's bsd()). A message refused so is sent again as root.
+#define DSERVER_RPC_SEND_AS_ROOT(send) ({ \
+		long int _sent = (send); \
+		if (_sent == -13 /* EACCES */) { \
+			long int _user = LINUX_SYSCALL(__NR_setfsuid, 0); \
+			if (_user != 0) { \
+				_sent = (send); \
+				LINUX_SYSCALL(__NR_setfsuid, _user); \
+			} \
+		} \
+		_sent; \
+	})
+
 static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
 #ifdef __NR_socketcall
 	return LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SENDMSG, ((long[6]) { socket, message, 0 }));
 #else
-	return LINUX_SYSCALL(__NR_sendmsg, socket, message, 0);
+	return DSERVER_RPC_SEND_AS_ROOT(LINUX_SYSCALL(__NR_sendmsg, socket, message, 0));
 #endif
 };
 
@@ -153,7 +167,7 @@ retry:
 #ifdef __NR_socketcall
 					ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SENDTO, ((long[6]) { socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length() }));
 #else
-					ret = LINUX_SYSCALL(__NR_sendto, socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length());
+					ret = DSERVER_RPC_SEND_AS_ROOT(LINUX_SYSCALL(__NR_sendto, socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length()));
 #endif
 					if (ret < 0) {
 						return ret;
@@ -185,7 +199,7 @@ retry:
 #ifdef __NR_socketcall
 					ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SENDTO, ((long[6]) { socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length() }));
 #else
-					ret = LINUX_SYSCALL(__NR_sendto, socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length());
+					ret = DSERVER_RPC_SEND_AS_ROOT(LINUX_SYSCALL(__NR_sendto, socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length()));
 #endif
 					if (ret < 0) {
 						return ret;
@@ -217,7 +231,7 @@ retry:
 #ifdef __NR_socketcall
 					ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SENDTO, ((long[6]) { socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length() }));
 #else
-					ret = LINUX_SYSCALL(__NR_sendto, socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length());
+					ret = DSERVER_RPC_SEND_AS_ROOT(LINUX_SYSCALL(__NR_sendto, socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length()));
 #endif
 					if (ret < 0) {
 						return ret;
@@ -249,7 +263,7 @@ retry:
 #ifdef __NR_socketcall
 					ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SENDTO, ((long[6]) { socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length() }));
 #else
-					ret = LINUX_SYSCALL(__NR_sendto, socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length());
+					ret = DSERVER_RPC_SEND_AS_ROOT(LINUX_SYSCALL(__NR_sendto, socket, &reply, sizeof(reply), 0, dserver_rpc_hooks_get_server_address(), dserver_rpc_hooks_get_server_address_length()));
 #endif
 					if (ret < 0) {
 						return ret;

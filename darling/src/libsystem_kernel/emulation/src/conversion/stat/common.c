@@ -55,14 +55,28 @@ void stat_unique_file_id(int dfd, const char* path, int linux_flags, struct linu
 	lstat->st_ino |= (unsigned long long) (ino_and_generation[1] & 0x1fffff) << 32;
 }
 
+// (see __files_have_owners)
+static void stat_owner(const struct linux_stat* lstat, uid_t* uid, gid_t* gid)
+{
+	if (__files_have_owners())
+	{
+		*uid = lstat->st_uid;
+		*gid = lstat->st_gid;
+	}
+	else
+	{
+		*uid = sys_geteuid();
+		*gid = sys_getegid();
+	}
+}
+
 void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
 {
 	stat->st_dev = lstat->st_dev;
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
 	stat->st_ino = lstat->st_ino;
-	stat->st_uid = /*lstat->st_uid*/ sys_geteuid();
-	stat->st_gid = /*lstat->st_gid*/ sys_getegid();
+	stat_owner(lstat, &stat->st_uid, &stat->st_gid);
 	if (S_ISCHR(lstat->st_mode) || S_ISBLK(lstat->st_mode))
 		stat->st_rdev = dev_linux_to_bsd(lstat->st_rdev);
 	else
@@ -85,8 +99,7 @@ void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat)
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
 	stat->st_ino = lstat->st_ino;
-	stat->st_uid = /*lstat->st_uid*/ sys_geteuid();
-	stat->st_gid = /*lstat->st_gid*/ sys_getegid();
+	stat_owner(lstat, &stat->st_uid, &stat->st_gid);
 	if (S_ISCHR(lstat->st_mode) || S_ISBLK(lstat->st_mode))
 		stat->st_rdev = dev_linux_to_bsd(lstat->st_rdev);
 	else

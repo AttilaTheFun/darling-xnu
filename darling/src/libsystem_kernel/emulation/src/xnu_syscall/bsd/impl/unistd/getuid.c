@@ -59,6 +59,12 @@ void __getuidgid(int32_t* uid, int32_t* gid) {
 	}
 };
 
+int __files_have_owners(void) {
+	int32_t uid;
+	__getuidgid(&uid, NULL);
+	return uid >= 501; // (nobody, -2, is a service too)
+};
+
 long __setuidgid(int32_t uid, int32_t gid) {
 	int ret = 0;
 

@@ -5,6 +5,7 @@
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
@@ -39,7 +40,11 @@ long sys_faccessat(int fd, const char* filename, int amode, int flag)
 	if (linux_flags == LINUX_AT_INVALID)
 		return -EINVAL;
 
-	ret = LINUX_SYSCALL(__NR_faccessat, vc.dfd, vc.path, amode, linux_flags);
+	// Linux's faccessat has no flags, and asks for the real user, which is always Linux's root here. faccessat2 (Linux 5.8)
+	// asks for the one files are opened with, as open would.
+	ret = LINUX_SYSCALL(439 /* faccessat2 */, vc.dfd, vc.path, amode, linux_flags | 0x200 /* AT_EACCESS */);
+	if (ret == -LINUX_ENOSYS)
+		ret = LINUX_SYSCALL(__NR_faccessat, vc.dfd, vc.path, amode, linux_flags);
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
