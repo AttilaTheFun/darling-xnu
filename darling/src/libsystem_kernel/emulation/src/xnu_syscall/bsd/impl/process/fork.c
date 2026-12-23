@@ -19,6 +19,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/aio/aio.h> // x86Sim
 #include <darling/emulation/common/tsd.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
@@ -110,6 +111,7 @@ long sys_fork(void)
 		ulock_atfork_child(); // x86Sim: no waiters in the child
 		nofile_limit_postfork_child();
 		bpf_device_postfork_child();
+		fd_wait_postfork_child();
 		aio_postfork_child(); // x86Sim
 
 		// create a new dserver RPC socket

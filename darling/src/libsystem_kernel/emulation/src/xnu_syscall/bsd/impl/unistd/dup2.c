@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup2.h>
 
 #include <darling/emulation/common/base.h>
@@ -11,6 +12,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 
 extern void kqueue_dup(int oldfd, int newfd);
@@ -34,6 +36,10 @@ long sys_dup2(int fd_from, int fd_to)
 	if (fd_from != fd_to && darling_fdcheck_close(fd_to, "dup2"))
 		return -EBADF;
 
+	uint32_t* closing = NULL;
+	if (fd_from != fd_to && LINUX_SYSCALL(__NR_fcntl, fd_from, 1 /* F_GETFD */, 0) >= 0)
+		closing = fd_wait_closing(fd_to);
+
 	// what fd_to was, if this replaces it
 	if (fd_from != fd_to)
 		replacing = socket_tables_replacing(fd_to);
@@ -48,6 +54,7 @@ long sys_dup2(int fd_from, int fd_to)
 		if (ret == -LINUX_EINVAL && fd_from == fd_to)
 			ret = fd_to;
 	#endif
+	fd_wait_closed(closing);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 	else {

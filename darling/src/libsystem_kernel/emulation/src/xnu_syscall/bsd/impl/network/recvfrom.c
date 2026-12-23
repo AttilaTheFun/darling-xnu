@@ -10,6 +10,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
 
 extern void *memcpy(void *dest, const void *src, __SIZE_TYPE__ n);
 
@@ -42,11 +43,11 @@ static long sys_recvfrom_common(int fd, void* buf, unsigned long len,
 	ret = LINUX_SYSCALL_C(cancelable, __NR_socketcall, LINUX_SYS_RECVFROM, ((long[6]) { fd, buf, len,
 			linux_flags, from, socklen }));
 #else
-	ret = LINUX_SYSCALL_C(cancelable, __NR_recvfrom, fd, buf, len, linux_flags, from, socklen);
+	ret = fd_wait_syscall(cancelable, fd, (long) buf, len, linux_flags, (long) from, (long) socklen, __NR_recvfrom);
 #endif
 
 	if (ret < 0)
-		ret = errno_linux_to_bsd(ret);
+		ret = fd_wait_read_result(fd, ret);
 	else if (from != NULL)
 	{
 		fixed = (struct sockaddr_fixup*) from;

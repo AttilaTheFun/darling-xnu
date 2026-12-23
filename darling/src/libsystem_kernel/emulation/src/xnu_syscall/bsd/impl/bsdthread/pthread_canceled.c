@@ -11,6 +11,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
 
 #include <darling/emulation/linux_premigration/signal/sigexc.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
 
 #include <darlingserver/rpc.h>
 
@@ -75,8 +76,6 @@ bool pthread_testcancel_presyscall(void)
 
 #define CANCELABLE_STR(x) #x
 #define CANCELABLE_XSTR(x) CANCELABLE_STR(x)
-
-long linux_syscall_cancelable(long a1, long a2, long a3, long a4, long a5, long a6, int nr, volatile uint8_t* marked);
 
 // the window from the check up to the syscall instruction ([0], [1]), and the exit ([2])
 extern const uintptr_t linux_syscall_cancelable_window[3];
@@ -278,7 +277,8 @@ long pthread_cancelable_syscall_restart(long a1, long a2, long a3, long a4, long
 
 uintptr_t pthread_cancelable_syscall_interrupted(uintptr_t ip)
 {
-	if (ip >= linux_syscall_cancelable_window[0] && ip < linux_syscall_cancelable_window[1] && cancel_marked())
+	if (ip >= linux_syscall_cancelable_window[0] && ip < linux_syscall_cancelable_window[1]
+			&& (cancel_marked() || fd_wait_interrupted()))
 		return linux_syscall_cancelable_window[2];
 	return ip;
 }

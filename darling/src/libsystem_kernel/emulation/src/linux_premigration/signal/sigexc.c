@@ -382,12 +382,14 @@ static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, void* fst
 #endif
 
 static void install_sigexc_handler(int linux_signum, bool restart, bool onstack);
+static void install_fd_closed_handler(void);
 
 void sigexc_setup1(void)
 {
 	handle_rt_signal(SIGNAL_SIGEXC_SUSPEND);
 	handle_rt_signal(SIGNAL_S2C);
 	install_sigexc_handler(SIGNAL_SIGEXC_STOP, true, true);
+	install_fd_closed_handler();
 }
 
 void sigexc_setup2(void)
@@ -396,6 +398,7 @@ void sigexc_setup2(void)
 	set = (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
 	set |= (1ull << (SIGNAL_S2C-1));
 	set |= (1ull << (SIGNAL_SIGEXC_STOP-1));
+	set |= (1ull << (SIGNAL_FD_CLOSED-1));
 
 	LINUX_SYSCALL(__NR_rt_sigprocmask, 1 /* LINUX_SIG_UNBLOCK */,
 		&set, NULL, sizeof(linux_sigset_t));
@@ -498,6 +501,23 @@ static void cancel_interrupted_syscall(struct linux_ucontext* ctxt)
 #elif defined(__aarch64__) || defined(__arm64__)
 	ctxt->uc_mcontext.gregs.pc = pthread_cancelable_syscall_interrupted(ctxt->uc_mcontext.gregs.pc);
 #endif
+}
+
+// Another thread closes the descriptor this one waits on (fd_wait.c): out of the syscall, if it is still in it. No
+// server is told and no thread-specific data is read outside the syscall's window: the thread may be anywhere.
+static void fd_closed_handler(int signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+{
+	cancel_interrupted_syscall(ctxt);
+}
+
+static void install_fd_closed_handler(void)
+{
+	struct linux_sigaction sa;
+	sa.sa_sigaction = (linux_sig_handler*) fd_closed_handler;
+	sa.sa_mask = ~0ull;
+	sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
+	sa.sa_restorer = sig_restorer;
+	LINUX_SYSCALL(__NR_rt_sigaction, SIGNAL_FD_CLOSED, &sa, NULL, sizeof(sa.sa_mask));
 }
 
 static void sigrt_handler_inner(int signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)

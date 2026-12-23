@@ -5,6 +5,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
 
 static long sys_readv_common(int fd, struct iovec* iovp, unsigned int len, bool cancelable);
 
@@ -23,9 +24,9 @@ static long sys_readv_common(int fd, struct iovec* iovp, unsigned int len, bool 
 {
 	int ret;
 
-	ret = LINUX_SYSCALL_C(cancelable, __NR_readv, fd, iovp, len);
+	ret = fd_wait_syscall(cancelable, fd, (long) iovp, len, 0, 0, 0, __NR_readv);
 	if (ret < 0)
-		ret = errno_linux_to_bsd(ret);
+		ret = fd_wait_read_result(fd, ret);
 
 	// on a socket, the error XNU's soreceive() would return (sostate.h)
 	if (ret <= 0 && SOCKET_READ_HOOKED(ret))

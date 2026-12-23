@@ -6,6 +6,7 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/common/guarded/table.h>
@@ -131,6 +132,8 @@ long sys_close_nocancel(int fd)
 	if (darling_fdcheck_close(fd, "close"))
 		return -EBADF;
 
+	uint32_t* closing = fd_wait_closing(fd);
+
 	socket_tables_close(fd);
 	sockextra_closed(fd); // x86Sim
 	select_fd_closed(fd); // x86Sim: wakes a select() watching it (select.c)
@@ -139,6 +142,7 @@ long sys_close_nocancel(int fd)
 	bpf_device_close(fd);
 
 	ret = LINUX_SYSCALL1(__NR_close, fd);
+	fd_wait_closed(closing);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 	else

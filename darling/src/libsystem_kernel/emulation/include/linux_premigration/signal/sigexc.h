@@ -14,6 +14,8 @@
 // this instead, and sigexc_handler takes it as a SIGSTOP sent by a process: darlingserver reports it to the
 // debugger as a Mach exception (EXC_SOFT_SIGNAL) while the process is traced, and stops the process otherwise.
 #define SIGNAL_SIGEXC_STOP (LINUX_SIGRTMIN + 2)
+// Interrupts a thread that waits on a descriptor another thread closes (fd_wait.h)
+#define SIGNAL_FD_CLOSED (LINUX_SIGRTMIN + 3)
 
 void sigexc_setup(void);
 

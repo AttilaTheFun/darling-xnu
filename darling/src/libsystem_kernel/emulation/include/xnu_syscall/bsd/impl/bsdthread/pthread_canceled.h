@@ -16,6 +16,7 @@
 #define PTHREAD_CANCEL_DISABLED_BYTE 2
 // The thread sets its fourth byte when a mark has ended an abortable wait (pthread_abortable_syscall()).
 #define PTHREAD_CANCEL_ABORTED_BYTE  3
+// Its second four bytes hold the thread's Linux ID once it has waited on a descriptor (fd_wait.c).
 
 long sys_pthread_canceled(int action);
 bool pthread_testcancel_presyscall(void);
@@ -36,6 +37,10 @@ long pthread_cancelable_syscall_restart(long a1, long a2, long a3, long a4, long
 // (-LINUX_EINTR for any other signal)
 #define PTHREAD_SYSCALL_ABORTED (-0x7fff)
 long pthread_abortable_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr);
+
+// the syscall itself: linux_syscall() that a signal's handler can end, once the byte `marked` is set or the descriptor
+// waited on is closed (see pthread_canceled.c)
+long linux_syscall_cancelable(long a1, long a2, long a3, long a4, long a5, long a6, int nr, volatile uint8_t* marked);
 
 // for the handler of the signal that darlingserver interrupts a cancelable syscall with:
 // takes the interrupted instruction pointer and returns the one to resume at
