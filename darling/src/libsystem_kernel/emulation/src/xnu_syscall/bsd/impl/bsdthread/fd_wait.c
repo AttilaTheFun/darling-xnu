@@ -177,19 +177,18 @@ static void end_waits(int fd, uint64_t* row)
 			continue;
 
 		// Until the call has ended, as XNU's close waits for it too. The signal is sent again, as one that comes just
-		// before the syscall's window is taken for nothing. (At most 2 s: a stopped thread doesn't end its call.)
-		for (int turn = 0; turn < 2000 && __atomic_load_n(&row[i], __ATOMIC_SEQ_CST) == (entry | closed); turn++)
+		// before the syscall's window is taken for nothing. An entry still there after some 40 ms is no wait's: its
+		// thread has ended, or left the call by a longjmp() out of a signal's handler, or runs a handler now, after
+		// which Linux itself finds the descriptor closed. It is freed.
+		uint64_t ended = entry | closed;
+		for (int turn = 0; turn < 50 && __atomic_load_n(&row[i], __ATOMIC_SEQ_CST) == ended; turn++)
 		{
 			if (LINUX_SYSCALL(__NR_tgkill, process, tid, SIGNAL_FD_CLOSED) == -LINUX_ESRCH)
-			{
-				// (its thread is gone, ended in the middle of the call)
-				uint64_t gone = entry | closed;
-				__atomic_compare_exchange_n(&row[i], &gone, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 				break;
-			}
 			struct { long sec, nsec; } pause = { 0, turn < 10 ? 20000 : 1000000 };
 			LINUX_SYSCALL(__NR_nanosleep, &pause, NULL);
 		}
+		__atomic_compare_exchange_n(&row[i], &ended, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 	}
 }
 
