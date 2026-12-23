@@ -1,16 +1,44 @@
-name: Darling CI (Submodule)
+name: Darling CI (arm64)
 
+# The fork's own Darling (AttilaTheFun/darling, juicebox-pins) for arm64, with this pull request's xnu in place of the
+# pinned one: builds libsystem_kernel, which holds what this fork changes. (Upstream's shared action built upstream's x86_64
+# Darling with this xnu, which cannot build: upstream has moved on.)
 on:
-  push:
-    branches: [ "main" ]
   pull_request:
-    types: [ synchronize, opened, reopened, ready_for_review ]
+    branches: [juicebox]
+    types: [synchronize, opened, reopened, ready_for_review]
+permissions:
+  contents: read
 
 jobs:
-  full_regression:
-    runs-on: ubuntu-latest
+  arm64:
+    # (our runner: never for a fork's pull request)
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    # Nimbus' juicebox image, which has what Darling's build needs
+    runs-on: [self-hosted, ci]
+    timeout-minutes: 60
     steps:
-      - name: Run Shared Action
-        uses: darlinghq/darling-shared_github_actions@submodule_full_regression_v1
-        with:
-          submodule-path: src/external/xnu
+      - name: Darling, with this xnu
+        env:
+          REF: refs/pull/${{ github.event.pull_request.number }}/merge
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 --branch juicebox-pins https://github.com/AttilaTheFun/darling.git darling
+          cd darling
+          export GIT_LFS_SKIP_SMUDGE=1
+          git submodule update -q --init --recursive --depth 1 --jobs 8
+          git -C src/external/xnu fetch -q --depth 1 https://github.com/AttilaTheFun/darling-xnu.git "$REF"
+          git -C src/external/xnu checkout -q FETCH_HEAD
+          git -C src/external/xnu submodule update -q --init --recursive --depth 1
+      # The one library that holds the emulation (applehost, juicebox's loader, is linked from its objects).
+      - name: libsystem_kernel
+        working-directory: darling
+        run: |
+          set -euo pipefail
+          mkdir build && cd build
+          # (with no swiftc on PATH: Darling's CMake builds its Swift CryptoKit when it finds one)
+          PATH=$(printf '%s\n' "$PATH" | tr ':' '\n' | while read -r p; do [ -x "$p/swiftc" ] || printf '%s:' "$p"; done)
+          export PATH="${PATH%:}"
+          cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DTARGET_ARM64=ON \
+            -DDSERVER_TESTS=OFF -DMLDR_TESTS=OFF
+          ninja -j 8 src/external/xnu/darling/src/libsystem_kernel/libsystem_kernel.dylib
