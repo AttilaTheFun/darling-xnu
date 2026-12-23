@@ -28,6 +28,7 @@
 #include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_traps.h>
 
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/qos_nice.h>
 #include <darlingserver/rpc.h>
 
 extern _libkernel_functions_t _libkernel_functions;
@@ -113,6 +114,7 @@ long sys_fork(void)
 		bpf_device_postfork_child();
 		fd_wait_postfork_child();
 		aio_postfork_child(); // x86Sim
+		qos_nice_postfork_child();
 
 		// create a new dserver RPC socket
 		__dserver_per_thread_socket_refresh();

@@ -12,7 +12,13 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/common/simple.h>
 
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/qos_nice.h>
+
 #include <darlingserver/rpc.h>
+
+// pthread_create's flags (libpthread's internal.h)
+#define PTHREAD_START_QOSCLASS      0x08000000
+#define PTHREAD_START_QOSCLASS_MASK 0x00ffffff
 
 int pthread_obj_size;
 bsdthread_entry_t pthread_entry_point;
@@ -96,6 +102,8 @@ long sys_bsdthread_register(void* thread_start, void* wqthread, int pthsize,
 
 	set_thread_handles(_pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF));
 
+	qos_nice_register();
+
 	// libpthread has set up the TSD of this thread, and it does so for every thread it creates later
 	g_registered = true;
 
@@ -125,6 +133,8 @@ void pthread_entry_point_wrapper(void* self, int thread_port, void* funptr,
 	sigexc_thread_setup();
 
 	set_thread_handles((uintptr_t) self);
+	// (always, as a new Linux thread has its creator's nice value)
+	qos_nice_priority((flags & PTHREAD_START_QOSCLASS) ? (flags & PTHREAD_START_QOSCLASS_MASK) : 0);
 
 	// No additional function calls should occur beyond this point. Otherwise, we will risk our
 	// registers being call-clobbered. I recommend reading the following doc for more details:
@@ -192,6 +202,15 @@ void pthread_entry_point_wrapper(void* self, int thread_port, void* funptr,
 	__builtin_unreachable();
 }
 
+// a workqueue thread's QoS for this run, from its flags (WQ_FLAG_THREAD_*)
+static void wqueue_set_qos(int flags)
+{
+	if (flags & 0x00100000 /* WQ_FLAG_THREAD_EVENT_MANAGER */)
+		qos_nice_thread(QOS_NICE_MANAGER);
+	else
+		qos_nice_thread((flags & 0x00004000 /* WQ_FLAG_THREAD_PRIO_QOS */) ? (flags & 0xfff) : QOS_NICE_UNSPECIFIED);
+}
+
 void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 		void* item, int reuse, int nevents)
 {
@@ -209,6 +228,7 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 #endif
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_ENTRY_SP, sp);
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_FLAGS, reuse); // x86Sim: see wq_mgr_* in workq_kernreturn.c
+	wqueue_set_qos(reuse);
 	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
 }
 
@@ -220,6 +240,7 @@ void wqueue_entry_point_asm_jump_entry_stack(void* self, int thread_port, void* 
 		void* item, int reuse, int nevents) {
 	uintptr_t entry_sp = _pthread_getspecific_direct(__PTK_DARLING_WQ_ENTRY_SP);
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_FLAGS, reuse); // x86Sim: see wq_mgr_* in workq_kernreturn.c
+	wqueue_set_qos(reuse);
 	if (entry_sp == 0)
 		wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
 

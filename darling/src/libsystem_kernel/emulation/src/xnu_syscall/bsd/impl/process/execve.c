@@ -26,6 +26,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
 
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/qos_nice.h>
 #include <darlingserver/rpc.h>
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
@@ -436,6 +437,8 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 
 	// let xtrace inject itself into the execve, if necessary
 	_xtrace_execve_inject(&envp);
+
+	qos_nice_exec();
 
 	ret = LINUX_SYSCALL(__NR_execve, path_to_exec, argvp, envp);
 	if (ret < 0)

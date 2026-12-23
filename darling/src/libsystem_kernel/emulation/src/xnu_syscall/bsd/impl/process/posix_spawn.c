@@ -1,6 +1,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/fileport_makefd.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/process/posix_spawn.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/dataless.h> // x86Sim
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/qos_nice.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -336,6 +337,7 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
 no_fork:
 		if (desc && desc->attrp)
 		{
+			qos_nice_spawned(desc->attrp->psa_apptype);
 			// x86Sim (RAM 2): the jetsam band launchd gave the job (process/memorystatus.c, for jetsam.py)
 			if (desc->attrp->psa_jetsam_flags & XNU_POSIX_SPAWN_JETSAM_SET)
 				x86sim_jetsam_spawned(desc->attrp->psa_priority);
