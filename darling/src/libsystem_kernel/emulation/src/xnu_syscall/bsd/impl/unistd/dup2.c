@@ -24,7 +24,7 @@ long sys_dup2(int fd_from, int fd_to)
 	unsigned long long replacing = 0;
 
 	// dup2(2): EBADF for a target beyond the descriptor limit
-	if (nofile_limit_exceeded(fd_to))
+	if (nofile_limit_out_of_range(fd_to))
 		return -EBADF;
 
 	if (guard_table_check(fd_to, guard_flag_prevent_close)) {

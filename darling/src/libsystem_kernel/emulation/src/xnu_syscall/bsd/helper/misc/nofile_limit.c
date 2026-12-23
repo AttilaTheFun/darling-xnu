@@ -28,6 +28,15 @@
 // a socket. A Darwin kernel doesn't count its own resources against the
 // process's descriptor limit, so lowering RLIMIT_NOFILE must not affect them.
 //
+// It also holds the descriptors by which libkqueue waits for the guest: for each
+// Mach port in a kqueue a socket to darlingserver and an eventfd or a signalfd,
+// an eventfd or a timerfd for other filters. Those take their numbers among the
+// guest's, so a server with many connections (each a port or two, and no
+// descriptor on a Mac) went beyond its limit without one of its own: cfprefsd,
+// limited to 512 by its launchd.plist, had 668, of which 15 were its own, and
+// could open no preferences file ("Too many open files"). They are not counted
+// either: see nofile_internal_below.
+//
 // Therefore the guest's setrlimit never lowers the Linux limit. Once the guest
 // sets RLIMIT_NOFILE, its (Darwin) values are kept here, getrlimit and
 // getdtablesize report them, and the calls that create descriptors enforce the
@@ -48,6 +57,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/access.h>
 
 #include <elfcalls.h>
 
@@ -222,13 +232,77 @@ out:
 	return ret;
 }
 
-int nofile_limit_exceeded(int fd)
+int nofile_limit_out_of_range(int fd)
 {
 	int limit;
 
 	nofile_init();
 	limit = __atomic_load_n(&nofile_enforced, __ATOMIC_RELAXED);
 	return limit >= 0 && fd >= limit;
+}
+
+static int nofile_same(const char* a, const char* b)
+{
+	while (*a && *a == *b)
+		a++, b++;
+	return *a == *b;
+}
+
+// How many of the descriptors below fd are libkqueue's own. No call of the
+// guest's makes an eventfd, a signalfd, a timerfd or a Unix socket of type
+// SOCK_SEQPACKET (darlingserver's kqchan). A kqueue is an epoll descriptor and
+// the guest's.
+static int nofile_internal_below(int fd)
+{
+	char path[48], target[64];
+	int count = 0;
+
+	for (int i = 0; i < fd; i++) {
+		long n;
+
+		__simple_sprintf(path, "/proc/self/fd/%d", i);
+		n = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, path, target, sizeof(target) - 1);
+		if (n <= 0)
+			continue;
+		target[n] = 0;
+
+		if (target[0] == 'a') {
+			count += nofile_same(target, "anon_inode:[eventfd]")
+				|| nofile_same(target, "anon_inode:[signalfd]")
+				|| nofile_same(target, "anon_inode:[timerfd]");
+		} else if (target[0] == 's') {
+			int type = 0, domain = 0;
+			unsigned int size = sizeof(int);
+
+			if (LINUX_SYSCALL(__NR_getsockopt, i, 1 /* SOL_SOCKET */, 3 /* SO_TYPE */, &type, &size) == 0
+					&& type == 5 /* SOCK_SEQPACKET */) {
+				size = sizeof(int);
+				count += LINUX_SYSCALL(__NR_getsockopt, i, 1 /* SOL_SOCKET */, 39 /* SO_DOMAIN */, &domain, &size) == 0
+					&& domain == 1 /* AF_UNIX */;
+			}
+		}
+	}
+
+	return count;
+}
+
+int nofile_limit_exceeded(int fd)
+{
+	// (counting takes a call or two for each descriptor, so what was found
+	// is kept, and counted again only once it is not enough)
+	static int uncounted;
+	int limit;
+
+	if (!nofile_limit_out_of_range(fd))
+		return 0;
+
+	limit = __atomic_load_n(&nofile_enforced, __ATOMIC_RELAXED);
+	if (fd - limit < __atomic_load_n(&uncounted, __ATOMIC_RELAXED))
+		return 0;
+
+	int found = nofile_internal_below(fd);
+	__atomic_store_n(&uncounted, found, __ATOMIC_RELAXED);
+	return fd - limit >= found;
 }
 
 long nofile_limit_check_new(long fd)
