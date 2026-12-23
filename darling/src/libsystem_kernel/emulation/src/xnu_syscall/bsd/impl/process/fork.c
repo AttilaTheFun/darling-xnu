@@ -25,10 +25,12 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/psynch/psynch_inproc.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
+#include <darling/emulation/xnu_syscall/mach/impl/mach_traps.h>
 
 #include <darlingserver/rpc.h>
 
 extern _libkernel_functions_t _libkernel_functions;
+extern mach_port_t mach_task_self_;
 
 // x86Sim (2026-11-13): libkqueue's child reset (libkqueue common/kqueue.c). Darling's libSystem.B (its libkqueue)
 // overrides this weak default; the simulator's libkqueue_sim is reached by its foreign hook. Both are called first
@@ -132,6 +134,10 @@ long sys_fork(void)
 			__simple_printf("Failed to checkin with darlingserver after fork\n");
 			__simple_abort();
 		}
+		// The child's own name for its task, which this emulation compares targets with (the vm traps). It is most often
+		// the parent's, as names are given in order; but a signal handled just before takes that name for its thread
+		// port. The program's libsystem_kernel asks for itself (_mach_fork_child), and its allocations then failed.
+		mach_task_self_ = task_self_trap_impl();
 		if (bsdthread_registered())
 			set_thread_handles(_pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF));
 		if (wdfd >= 0)
