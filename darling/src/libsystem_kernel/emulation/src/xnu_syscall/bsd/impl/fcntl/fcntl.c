@@ -373,7 +373,7 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 		case F_DUPFD:
 		case F_DUPFD_CLOEXEC:
 			// fcntl(2): EINVAL for a minimum beyond the descriptor limit
-			if (arg >= 0 && arg <= INT_MAX && nofile_limit_exceeded((int)arg))
+			if (arg >= 0 && arg <= INT_MAX && nofile_limit_out_of_range((int)arg))
 				return -EINVAL;
 			break;
 		case F_GETPATH:

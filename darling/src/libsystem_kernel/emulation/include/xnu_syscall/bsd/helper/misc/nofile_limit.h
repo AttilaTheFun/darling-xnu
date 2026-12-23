@@ -9,11 +9,16 @@
 long nofile_limit_get(struct xnu_rlimit* rlp);
 long nofile_limit_set(const struct xnu_rlimit* rlp);
 
-// Returns 1 if fd is at or above the guest's soft limit.
+// Returns 1 if fd is at or above the guest's soft limit: a number the guest
+// may not ask for (dup2's target, F_DUPFD's minimum).
+int nofile_limit_out_of_range(int fd);
+
+// For a descriptor just created: returns 1 if the guest has as many as its soft
+// limit without it. libkqueue's own don't count, so fd itself may be above.
 int nofile_limit_exceeded(int fd);
 
 // For calls that just created fd (or a negative error): returns fd, or closes
-// it and returns -EMFILE if it is at or above the guest's soft limit.
+// it and returns -EMFILE if it is one more than the guest's soft limit.
 long nofile_limit_check_new(long fd);
 
 // Formats "__mldr_nofile=<soft>,<hard>" for the guest's limit into buf.
