@@ -6,6 +6,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h> // x86Sim
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
@@ -44,6 +45,7 @@ long sys_lstat(const char* path, struct stat* stat)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
+	stat_unique_file_id(LINUX_AT_FDCWD, vc.path, LINUX_AT_SYMLINK_NOFOLLOW, &lstat);
 	stat_linux_to_bsd(&lstat, stat);
 
 	return 0;
@@ -82,6 +84,7 @@ long sys_lstat64(const char* path, darling_stat64_t* stat)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
+	stat_unique_file_id(LINUX_AT_FDCWD, vc.path, LINUX_AT_SYMLINK_NOFOLLOW, &lstat);
 	stat_linux_to_bsd64(&lstat, stat);
 	if ((lstat.st_mode & 0170000) != 0120000) // x86Sim: chflags flags (none on symlinks)
 		stat_set_flags64(stat, x86sim_bsdflags_get_at(vc.dfd, vc.path, 1));

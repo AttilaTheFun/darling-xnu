@@ -185,6 +185,7 @@ void fsgetpath_rename_prepare(int ldfd, const char* lpath, struct fsgp_rename* r
 	r->oldpath[0] = 0;
 	if (LINUX_SYSCALL(__NR_newfstatat, ldfd, lpath, &lst, FSGP_LINUX_AT_SYMLINK_NOFOLLOW) < 0)
 		return;
+	stat_unique_file_id(ldfd, lpath, FSGP_LINUX_AT_SYMLINK_NOFOLLOW, &lst); // the ID getattrlist gave out
 	r->dev = (unsigned int) lst.st_dev;
 	r->ino = lst.st_ino;
 	r->isdir = (lst.st_mode & 0170000) == 0040000;

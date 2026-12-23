@@ -44,6 +44,7 @@ long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
+	stat_unique_file_id(vc.dfd, vc.path, linux_flags, &lstat);
 	stat_linux_to_bsd(&lstat, stat);
 
 	return 0;
@@ -80,6 +81,7 @@ long sys_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
+	stat_unique_file_id(vc.dfd, vc.path, linux_flags, &lstat);
 	stat_linux_to_bsd64(&lstat, stat);
 	if ((lstat.st_mode & 0170000) != 0120000) // x86Sim: chflags flags (none on symlinks)
 		stat_set_flags64(stat, x86sim_bsdflags_get_at(vc.dfd, vc.path, linux_flags & LINUX_AT_SYMLINK_NOFOLLOW));
