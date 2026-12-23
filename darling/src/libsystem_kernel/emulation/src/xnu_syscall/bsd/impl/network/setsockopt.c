@@ -1,5 +1,6 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/network/setsockopt.h>
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <sys/errno.h>
 
@@ -25,6 +26,16 @@ static long check_socket(int fd)
 	return sys_getsockopt(fd, BSD_SOL_SOCKET, BSD_SO_TYPE, &type, &len);
 }
 
+// Whether both directions of a socket have ended, whoever ended them (XNU: SS_CANTRCVMORE and SS_CANTSENDMORE).
+// Linux says POLLHUP for that, and for a socket that was never connected; POLLRDHUP only when nothing more comes in.
+static bool both_ended(int fd)
+{
+	struct { int fd; short events, revents; } p = { fd, 0x2000 /* POLLRDHUP */, 0 };
+	struct { long sec, nsec; } now = { 0, 0 };
+
+	return LINUX_SYSCALL(__NR_ppoll, &p, 1, &now, NULL, 0) == 1 && (p.revents & 0x2010) == 0x2010 /* and POLLHUP */;
+}
+
 long sys_setsockopt(int fd, int level, int optname, const void* optval, int optlen)
 {
 	int ret, linux_level, linux_optname;
@@ -33,6 +44,13 @@ long sys_setsockopt(int fd, int level, int optname, const void* optval, int optl
 
 	if (ROUTE_SOCKET_ACTIVE() && route_socket_sockopt(fd, 1, level, optname, (void*) optval, &optlen, &route_ret))
 		return route_ret;
+
+	// XNU takes no option once both directions have ended (sosetoptlock()), and Network.framework counts on it: closing
+	// a connection both sides have ended, it asks for the abort of a zero SO_LINGER. Taken, that reset the connection
+	// and threw away what was still on its way: the last megabytes of an answer. (A Mac's SOF_NPX_SETOPTSHUT, which
+	// lifts this, is set by SO_NP_EXTENSIONS; that isn't here.)
+	if (both_ended(fd))
+		return -EINVAL;
 
 	// XNU's SOF_NOSIGPIPE (sooptcopyin() of an int)
 	if (level == BSD_SOL_SOCKET && optname == BSD_SO_NOSIGNAL) {
