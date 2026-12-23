@@ -160,6 +160,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
 	src/xnu_syscall/bsd/impl/bsdthread/bsdthread_terminate.c
 	src/xnu_syscall/bsd/impl/bsdthread/disable_threadsignal.c
+	src/xnu_syscall/bsd/impl/bsdthread/fd_wait.c
 	src/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.c
 	src/xnu_syscall/bsd/impl/bsdthread/pthread_chdir.c
 	src/xnu_syscall/bsd/impl/bsdthread/pthread_fchdir.c

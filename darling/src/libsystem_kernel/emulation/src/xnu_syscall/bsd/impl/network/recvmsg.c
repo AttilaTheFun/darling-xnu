@@ -12,6 +12,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/getsockopt.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
 
 extern void *malloc(__SIZE_TYPE__ size);
@@ -75,11 +76,11 @@ static long sys_recvmsg_common(int socket, struct bsd_msghdr* msg, int flags, bo
 	ret = LINUX_SYSCALL_C(cancelable, __NR_socketcall, LINUX_SYS_RECVMSG,
 			((long[6]) { socket, &lmsg, linux_flags }));
 #else
-	ret = LINUX_SYSCALL_C(cancelable, __NR_recvmsg, socket, &lmsg, linux_flags);
+	ret = fd_wait_syscall(cancelable, socket, (long) &lmsg, linux_flags, 0, 0, 0, __NR_recvmsg);
 #endif
 
 	if (ret < 0)
-		ret = errno_linux_to_bsd(ret);
+		ret = fd_wait_read_result(socket, ret);
 	else
 	{
 		struct bsd_cmsghdr* bchdr;

@@ -11,6 +11,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/network/socket.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
@@ -39,10 +40,12 @@ static long sys_accept_common(int fd, void* from, int* socklen, bool cancelable)
 #ifdef __NR_socketcall
 	ret = LINUX_SYSCALL_C(cancelable, __NR_socketcall, LINUX_SYS_ACCEPT, ((long[6]) { fd, from, socklen }));
 #else
-	ret = LINUX_SYSCALL_C(cancelable, __NR_accept, fd, from, socklen);
+	ret = fd_wait_syscall(cancelable, fd, (long) from, (long) socklen, 0, 0, 0, __NR_accept);
 #endif
 
-	if (ret < 0)
+	if (ret == FD_WAIT_CLOSED_SOCKET || ret == FD_WAIT_CLOSED_PIPE)
+		ret = -ECONNABORTED;
+	else if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 	else if ((ret = nofile_limit_check_new(ret)) >= 0)
 	{

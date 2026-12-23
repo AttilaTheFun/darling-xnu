@@ -11,6 +11,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 
 extern void kqueue_dup(int oldfd, int newfd);
@@ -33,6 +34,9 @@ long sys_dup2(int fd_from, int fd_to)
 	// (juicebox#179: dup2 over a descriptor of Darling's internals closes it from under its owner)
 	if (fd_from != fd_to && darling_fdcheck_close(fd_to, "dup2"))
 		return -EBADF;
+
+	if (fd_from != fd_to && LINUX_SYSCALL(__NR_fcntl, fd_from, 1 /* F_GETFD */, 0) >= 0)
+		fd_wait_closing(fd_to);
 
 	// what fd_to was, if this replaces it
 	if (fd_from != fd_to)
