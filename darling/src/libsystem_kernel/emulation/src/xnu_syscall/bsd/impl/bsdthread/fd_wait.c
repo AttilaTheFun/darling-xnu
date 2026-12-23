@@ -19,13 +19,21 @@
 // A descriptor's waits are all in one row: a close looks at that row alone. A wait that finds its row full is made
 // without an entry, and no close wakes it.
 #define ROWS 64
-#define ROW_LENGTH 16
+#define ROW_LENGTH 14
+#define ROW_CLOSING 4
 #define CLOSED_SOCKET (1ull << 63)
 #define CLOSED_PIPE   (1ull << 62)
 #define THREAD(entry) ((int) (((entry) >> 32) & 0x3fffffff))
 #define ENTRY(fd, tid) (((uint64_t) (uint32_t) (tid) << 32) | ((uint32_t) (fd) + 1u))
 
-static uint64_t waits[ROWS][ROW_LENGTH];
+// A row's descriptors that are being closed, plus one: a close enters its descriptor here first and looks for waits
+// then; a wait is entered first and looks here then. So one of the two sees the other, however close they come.
+// (A close that finds no room here goes ahead without: a wait that begins at the same moment may be missed.)
+static struct row
+{
+	uint64_t waits[ROW_LENGTH];
+	uint32_t closing[ROW_CLOSING];
+} __attribute__((aligned(128))) rows[ROWS];
 
 // the calling thread's Linux ID, kept in the second half of its cancel slot (zeroed as the thread starts:
 // set_thread_handles())
@@ -44,7 +52,7 @@ static int current_tid(uint32_t* slot)
 
 static uint64_t* wait_begin(int fd, int tid)
 {
-	uint64_t* row = waits[fd % ROWS];
+	uint64_t* row = rows[fd % ROWS].waits;
 	for (int i = 0; i < ROW_LENGTH; i++)
 	{
 		uint64_t none = 0;
@@ -67,6 +75,16 @@ long fd_wait_syscall(bool cancelable, int fd, long a2, long a3, long a4, long a5
 	if (entry == NULL)
 		return cancelable ? pthread_cancelable_syscall_restart(fd, a2, a3, a4, a5, a6, nr)
 				: linux_syscall(fd, a2, a3, a4, a5, a6, nr);
+
+	const uint32_t* closing = rows[fd % ROWS].closing;
+	for (int i = 0; i < ROW_CLOSING; i++)
+	{
+		if (__atomic_load_n(&closing[i], __ATOMIC_SEQ_CST) == (uint32_t) fd + 1u)
+		{
+			__atomic_store_n(entry, 0, __ATOMIC_SEQ_CST);
+			return -LINUX_EBADF;
+		}
+	}
 
 	long ret;
 	for (;;)
@@ -175,37 +193,61 @@ static void end_waits(int fd, uint64_t* row)
 	}
 }
 
-void fd_wait_closing(int fd)
+uint32_t* fd_wait_closing(int fd)
 {
 	if (fd < 0)
-		return;
-	uint64_t* row = waits[fd % ROWS];
+		return NULL;
+
+	struct row* row = &rows[fd % ROWS];
+	uint32_t* closing = NULL;
+	for (int i = 0; i < ROW_CLOSING && closing == NULL; i++)
+	{
+		uint32_t none = 0;
+		if (__atomic_compare_exchange_n(&row->closing[i], &none, (uint32_t) fd + 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+			closing = &row->closing[i];
+	}
+
 	for (int i = 0; i < ROW_LENGTH; i++)
 	{
-		if ((uint32_t) __atomic_load_n(&row[i], __ATOMIC_RELAXED) == (uint32_t) fd + 1u)
+		if ((uint32_t) __atomic_load_n(&row->waits[i], __ATOMIC_SEQ_CST) == (uint32_t) fd + 1u)
 		{
-			end_waits(fd, row);
-			return;
+			end_waits(fd, row->waits);
+			break;
 		}
 	}
+	return closing;
+}
+
+void fd_wait_closed(uint32_t* closing)
+{
+	if (closing != NULL)
+		__atomic_store_n(closing, 0, __ATOMIC_SEQ_CST);
 }
 
 bool fd_wait_interrupted(void)
 {
 	int tid = LINUX_SYSCALL0(__NR_gettid);
-	for (int i = 0; i < ROWS * ROW_LENGTH; i++)
+	for (int r = 0; r < ROWS; r++)
 	{
-		uint64_t entry = __atomic_load_n(&waits[0][0] + i, __ATOMIC_SEQ_CST);
-		if ((entry & (CLOSED_SOCKET | CLOSED_PIPE)) && THREAD(entry) == tid)
-			return true;
+		for (int i = 0; i < ROW_LENGTH; i++)
+		{
+			uint64_t entry = __atomic_load_n(&rows[r].waits[i], __ATOMIC_SEQ_CST);
+			if ((entry & (CLOSED_SOCKET | CLOSED_PIPE)) && THREAD(entry) == tid)
+				return true;
+		}
 	}
 	return false;
 }
 
 void fd_wait_postfork_child(void)
 {
-	for (int i = 0; i < ROWS * ROW_LENGTH; i++)
-		(&waits[0][0])[i] = 0;
+	for (int r = 0; r < ROWS; r++)
+	{
+		for (int i = 0; i < ROW_LENGTH; i++)
+			__atomic_store_n(&rows[r].waits[i], 0, __ATOMIC_RELAXED);
+		for (int i = 0; i < ROW_CLOSING; i++)
+			__atomic_store_n(&rows[r].closing[i], 0, __ATOMIC_RELAXED);
+	}
 	if (bsdthread_registered())
 		((uint32_t*) bsdthread_cancel_marked_slot())[CANCEL_SLOT_TID] = 0;
 }

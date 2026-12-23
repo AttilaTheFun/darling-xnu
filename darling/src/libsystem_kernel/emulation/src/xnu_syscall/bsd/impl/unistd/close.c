@@ -132,7 +132,7 @@ long sys_close_nocancel(int fd)
 	if (darling_fdcheck_close(fd, "close"))
 		return -EBADF;
 
-	fd_wait_closing(fd);
+	uint32_t* closing = fd_wait_closing(fd);
 
 	socket_tables_close(fd);
 	sockextra_closed(fd); // x86Sim
@@ -142,6 +142,7 @@ long sys_close_nocancel(int fd)
 	bpf_device_close(fd);
 
 	ret = LINUX_SYSCALL1(__NR_close, fd);
+	fd_wait_closed(closing);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 	else

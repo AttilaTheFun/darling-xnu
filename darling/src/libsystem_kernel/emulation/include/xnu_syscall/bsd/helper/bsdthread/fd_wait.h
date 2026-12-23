@@ -20,8 +20,10 @@ long fd_wait_syscall(bool cancelable, int fd, long a2, long a3, long a4, long a5
 // 0 for the end
 long fd_wait_read_result(int fd, long result);
 
-// before fd is closed: ends the calls that wait on it
-void fd_wait_closing(int fd);
+// before fd is closed: ends the calls that wait on it; one that comes from now on finds fd closed (EBADF), until
+// fd_wait_closed(), once Linux has closed it, with what this returned
+uint32_t* fd_wait_closing(int fd);
+void fd_wait_closed(uint32_t* closing);
 
 // whether a close has ended the calling thread's wait (for the handler of the signal that interrupted it)
 bool fd_wait_interrupted(void);
