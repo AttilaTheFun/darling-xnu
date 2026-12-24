@@ -21,7 +21,6 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/openat.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/write.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
@@ -44,6 +43,12 @@
 #define PD_ALLOWS_IDLE_EXIT 0x2
 #define PD_IS_DIRTY 0x4
 
+// A file is one line, always as long and written in place: the priority, the dirty flags, the user data, whether it is
+// in the background, its role. The first is as wide as any number of its kind, so the flags (one digit) are always the
+// character at JS_DIRTY, which a process changes for itself in memory (js_own).
+#define JS_LENGTH 64
+#define JS_DIRTY 12
+
 struct js_state { long priority; long dirty; uint64_t user_data; long bg; long role; };
 
 static void js_path(char* path, int pid)
@@ -60,6 +65,14 @@ static long parse_num(const char** p)
 	return neg ? -v : v;
 }
 
+// The files here are opened and closed within one call, so nothing can watch their descriptors: sys_close's search of
+// every kqueue, and the rest it does for a program's own descriptors, would be for nothing, twice at each edge of an XPC
+// transaction.
+static void js_close(int fd)
+{
+	LINUX_SYSCALL1(__NR_close, fd);
+}
+
 static void js_read(int pid, struct js_state* st)
 {
 	char path[96], buf[96];
@@ -73,7 +86,7 @@ static void js_read(int pid, struct js_state* st)
 	if (fd < 0)
 		return;
 	long n = sys_read(fd, buf, sizeof(buf) - 1);
-	sys_close(fd);
+	js_close(fd);
 	if (n <= 0)
 		return;
 	buf[n] = 0;
@@ -93,18 +106,58 @@ static void js_write(int pid, const struct js_state* st)
 {
 	char path[96], buf[96];
 	js_path(path, pid);
-	long fd = sys_openat(-2, path, 0x1 | 0x200 | 0x400 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
+	// (written over in place, always as long, and never cut to nothing first: Linux starts writing a file that was
+	// emptied and filled again to the disk as it is closed, and this is written at every edge of an XPC transaction)
+	long fd = sys_openat(-2, path, 0x1 | 0x200 /* O_WRONLY|O_CREAT */, 0644);
 	if (fd == -2 /* ENOENT: no directory yet */)
 	{
 		sys_mkdir(JS_DIR, 0755);
-		fd = sys_openat(-2, path, 0x1 | 0x200 | 0x400, 0644);
+		fd = sys_openat(-2, path, 0x1 | 0x200, 0644);
 	}
 	if (fd < 0)
 		return;
-	__simple_sprintf(buf, "%d %d %d %d %d\n", (int)st->priority, (int)st->dirty, (int)st->user_data, (int)st->bg,
+	char priority[16];
+	__simple_sprintf(priority, "%d", (int)st->priority);
+	int length = 0, digits = __simple_strlen(priority);
+	while (length < JS_DIRTY - 1 - digits)
+		buf[length++] = ' ';
+	__simple_sprintf(buf + length, "%s %d %d %d %d\n", priority, (int)st->dirty & 7, (int)st->user_data, (int)st->bg,
 		(int)st->role);
-	sys_write(fd, buf, __simple_strlen(buf));
-	sys_close(fd);
+	length = __simple_strlen(buf);
+	while (length < JS_LENGTH)
+		buf[length++] = ' ';
+	sys_write(fd, buf, length);
+	js_close(fd);
+}
+
+// This process's own file, mapped, or NULL (it has none yet). A process that serves XPC says it is dirty and clean again
+// for every transaction (diagnosticd, taking a simulator's log entries, 3,800 times a second): opening, reading and
+// writing the file each time was most of what such a process did.
+static int own_pid;
+static char* own_line;
+
+static char* js_own(int me)
+{
+	if (__atomic_load_n(&own_pid, __ATOMIC_ACQUIRE) == me)
+		return own_line;
+
+	char path[96];
+	js_path(path, me);
+	long fd = sys_openat(-2, path, 0x2 /* O_RDWR */, 0);
+	if (fd < 0)
+		return 0;
+	char last;
+	long at = -1;
+	if (LINUX_SYSCALL(__NR_pread64, fd, &last, 1, JS_LENGTH - 1) == 1)
+		at = LINUX_SYSCALL(__NR_mmap, 0, JS_LENGTH, 3 /* read, write */, 1 /* MAP_SHARED */, fd, 0);
+	js_close(fd);
+	if (at < 0 && at > -4096)
+		return 0;
+	// (a fork's child leaves its parent's mapping where it is; two threads that get here at once each make one, and
+	// either will do)
+	own_line = (char*)at;
+	__atomic_store_n(&own_pid, me, __ATOMIC_RELEASE);
+	return (char*)at;
 }
 
 // posix_spawn's child (attributes with POSIX_SPAWN_JETSAM_SET): the band launchd gave the job.
@@ -153,19 +206,25 @@ long sys_memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, voi
 
 // proc_info(PROC_INFO_CALL_DIRTYCONTROL, pid, flavor, arg, buffer, buffersize): proc_track_dirty, proc_set_dirty,
 // proc_get_dirty, proc_clear_dirty.
-// A process's own proc_set_dirty runs at each XPC transaction edge: the last value it set is kept (per pid, so a
-// fork child starts over), and setting the same value again does no file I/O.
-static int self_pid;
-static int self_dirty = -1;
-
+// A process's own proc_set_dirty runs at each XPC transaction edge: once it has a file, that is a store in memory.
 long x86sim_dirtycontrol(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int32_t bufsize)
 {
 	struct js_state st;
 	int me = (int)sys_getpid();
 	if (pid <= 0)
 		pid = me;
-	if (flavor == DC_SET && pid == me && self_pid == me && self_dirty == (arg ? 1 : 0))
-		return 0;
+	if (flavor == DC_SET && pid == me)
+	{
+		char* line = js_own(me);
+		if (line != 0)
+		{
+			if (arg)
+				__atomic_fetch_or(&line[JS_DIRTY], PD_IS_DIRTY, __ATOMIC_RELAXED);
+			else
+				__atomic_fetch_and(&line[JS_DIRTY], ~PD_IS_DIRTY, __ATOMIC_RELAXED);
+			return 0;
+		}
+	}
 	js_read(pid, &st);
 	long was = st.dirty;
 	switch (flavor)
@@ -178,11 +237,6 @@ long x86sim_dirtycontrol(int32_t pid, uint32_t flavor, uint64_t arg, void* buffe
 			// xnu fails this with EINVAL for an untracked process; it always succeeded here, and still does (the
 			// bit is recorded, jetsam.py only acts on tracked processes)
 			st.dirty = arg ? (st.dirty | PD_IS_DIRTY) : (st.dirty & ~PD_IS_DIRTY);
-			if (pid == me)
-			{
-				self_pid = me;
-				self_dirty = arg ? 1 : 0;
-			}
 			break;
 		case DC_GET:
 			// XNU returns the flags as the call's value: libproc's proc_get_dirty passes no buffer and reads the
