@@ -19,7 +19,13 @@ struct wq_kevent_data
 	int capacity;
 	// x86Sim: if set, called on the returning thread instead of sem_up(&sem)
 	void (*returned)(struct wq_kevent_data* data);
+	// juicebox: not 0 from when the batch is handed out until its thread returns it, another each time
+	unsigned run;
 };
+
+// A thread starts on a batch: how many of its events are still to be handled (kevent_qos.c)
+int wq_batch_claim(struct wq_kevent_data* batch);
+int wq_events_start(const void* events, int n);
 
 struct timespec;
 

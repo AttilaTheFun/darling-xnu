@@ -10,6 +10,7 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/signal/sigexc.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.h>
 #include <darling/emulation/common/simple.h>
 
 #include <darlingserver/rpc.h>
@@ -209,6 +210,10 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 #endif
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_ENTRY_SP, sp);
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_FLAGS, reuse); // x86Sim: see wq_mgr_* in workq_kernreturn.c
+#ifndef VARIANT_DYLD
+	if (item != NULL && nevents > 0)
+		nevents = wq_events_start(item, nevents);
+#endif
 	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
 }
 

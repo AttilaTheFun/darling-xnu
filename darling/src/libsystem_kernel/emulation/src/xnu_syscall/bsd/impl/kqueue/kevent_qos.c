@@ -58,7 +58,7 @@ long sys_kevent_qos(int	kq, const struct kevent_qos_s *changelist, int nchanges,
 	int rv;
 	struct kevent64_s* changelist64 = NULL;
 	struct kevent64_s* eventlist64 = NULL;
-	struct wq_kevent_data wq_kevent;
+	struct wq_kevent_data wq_kevent = {};
 	struct timespec polling_timeout = {};
 
 	if ((kq == -1) != !!(flags & KEVENT_FLAG_WORKQ))
@@ -196,6 +196,11 @@ struct wq_knote_qos
 	bool used;
 	// juicebox: also in wq_qos_by_kq (kq_ident != ident)
 	bool in_kq;
+	// juicebox: the batch in which a thread took its last event, and that batch's run (wq_events_claim); not since it
+	// was last enabled. Claimed without a batch: until it is enabled
+	bool claimed;
+	const struct wq_kevent_data* claimant;
+	unsigned claimant_run;
 	uint32_t qos;
 	// workloop the knote was registered on with kevent_id (0: the workq kqueue)
 	uint64_t workloop;
@@ -386,6 +391,19 @@ static struct wq_knote_qos* wq_qos_find_locked(uint64_t ident, int16_t filter, u
 	return by_ident;
 }
 
+static bool wq_knote_live_locked(const struct kevent_qos_s* ev);
+static void wq_msg_drop(const struct kevent_qos_s* ev);
+static void wq_msgs_sweep(void);
+
+static void wq_qos_remove_locked(struct wq_knote_qos* e)
+{
+	wq_qos_unlink_locked(e);
+	e->used = false;
+	e->next_ident = wq_qos_free;
+	wq_qos_free = e;
+	wq_qos_count--;
+}
+
 static void wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
 {
 	struct wq_knote_qos* e;
@@ -399,13 +417,7 @@ static void wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
 	{
 		// x86Sim: see wq_apply_changes: only called once the delete took effect
 		if (e != NULL)
-		{
-			wq_qos_unlink_locked(e);
-			e->used = false;
-			e->next_ident = wq_qos_free;
-			wq_qos_free = e;
-			wq_qos_count--;
-		}
+			wq_qos_remove_locked(e);
 	}
 	else if (ch->flags & EV_ADD)
 	{
@@ -437,6 +449,7 @@ static void wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
 			e->filter = ch->filter;
 			e->udata = ch->udata;
 			e->qos = ch->qos;
+			e->claimed = false;
 			if (!e->used || workloop != 0)
 				e->workloop = workloop;
 			e->used = true;
@@ -444,9 +457,103 @@ static void wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
 				wq_qos_link_locked(e);
 		}
 	}
-	else if (e != NULL && ch->qos != 0)
-		e->qos = ch->qos;
+	else if (e != NULL)
+	{
+		if (ch->qos != 0)
+			e->qos = ch->qos;
+		if (ch->flags & EV_ENABLE)
+			e->claimed = false;
+		else if (ch->flags & EV_DISABLE)
+		{
+			// (no event of it is on its way: a delete is deferred, as XNU's of any disabled knote)
+			e->claimed = true;
+			e->claimant = NULL;
+		}
+	}
 	libsimple_lock_unlock(&wq_qos_lock);
+}
+
+/*
+ * A thread takes these events now, `batch`'s or (NULL) ones it asked for itself: those whose knotes were deleted since
+ * are left out. Returns how many are left. (Then wq_msgs_sweep, once no lock is held.)
+ *
+ * XNU disables an EV_DISPATCH2 knote as the thread that will handle its event picks it up. Until then EV_DELETE deletes
+ * the knote, and the event with it; from then on it is deferred (EINPROGRESS), and libdispatch leaves the knote to the
+ * thread with the event. Here libkqueue disables the knote when the manager thread reads the event, long before a
+ * thread has it. A mach channel disconnecting meanwhile was told that a reply's event was in progress, while the thread
+ * with the event left the reply to the disconnection: the reply stayed on the channel's list, every later attempt was
+ * deferred too, the disconnection never finished, and every later message on the channel stayed in the process (a
+ * simulator's CoreSimulatorBridge after SpringBoard died: every install and launch waited for ever). The same is
+ * possible while the thread has the event, for microseconds on XNU but far longer here. So a knote remembers which
+ * thread's batch has its event, and wq_apply_changes defers a delete only while that thread is still at it: before,
+ * the event goes with the knote, and afterwards there is none that anyone could still handle.
+ *
+ * A workloop's events are its servicer's from when it is bound (wl_bind_locked), not from when its thread starts: with
+ * the last of them deleted in between, libdispatch could free the workloop that the thread is about to start on.
+ */
+static int wq_events_claim(struct kevent_qos_s* events, int n, const struct wq_kevent_data* batch)
+{
+	int i, kept = 0;
+
+	for (i = 0; i < n; i++)
+	{
+		bool live = true;
+		if (events[i].filter != EVFILT_WORKLOOP && !(events[i].flags & EV_ERROR))
+		{
+			libsimple_lock_lock(&wq_qos_lock);
+			live = wq_knote_live_locked(&events[i]);
+			if (live)
+			{
+				struct wq_knote_qos* e = wq_qos_find_locked(events[i].ident, events[i].filter, events[i].udata);
+				e->claimed = true;
+				e->claimant = batch;
+				e->claimant_run = batch != NULL ? batch->run : 0;
+			}
+			libsimple_lock_unlock(&wq_qos_lock);
+		}
+		if (!live)
+			wq_msg_drop(&events[i]);
+		else if (kept++ != i)
+			events[kept - 1] = events[i];
+	}
+	return kept;
+}
+
+int wq_batch_claim(struct wq_kevent_data* batch)
+{
+	if (batch->run != 0 && !batch->workloop) // (wq_deliver's)
+	{
+		batch->nevents = wq_events_claim(batch->events, batch->nevents, batch);
+		wq_msgs_sweep();
+	}
+	return batch->nevents;
+}
+
+static unsigned wq_batch_new_run(void)
+{
+	static unsigned runs;
+	unsigned run;
+	while ((run = __atomic_add_fetch(&runs, 1, __ATOMIC_RELAXED)) == 0);
+	return run;
+}
+
+// Whether no thread is at work on the event of this deferred delete's knote: then the knote is forgotten here, and with
+// it an event that no thread has taken yet (see wq_events_claim)
+static bool wq_qos_delete_unclaimed(const struct kevent_qos_s* ch)
+{
+	struct wq_knote_qos* e;
+	bool unclaimed = false;
+
+	libsimple_lock_lock(&wq_qos_lock);
+	e = wq_qos_find_locked(ch->ident, ch->filter, ch->udata);
+	if (e != NULL && e->udata == ch->udata && (!e->claimed || (e->claimant != NULL
+			&& __atomic_load_n(&e->claimant->run, __ATOMIC_ACQUIRE) != e->claimant_run)))
+	{
+		wq_qos_remove_locked(e);
+		unclaimed = true;
+	}
+	libsimple_lock_unlock(&wq_qos_lock);
+	return unclaimed;
 }
 
 /*
@@ -532,6 +639,18 @@ static int wq_apply_changes(const struct kevent_qos_s* changelist, int nchanges,
 	for (i = 0; i < nr && i < nchanges; i++)
 		if (rc[i].ident == ch64[i].ident && ch64[i].ident != changelist[i].ident)
 			rc[i].ident = changelist[i].ident;
+	// a delete is deferred only while a thread is at work on the knote's event (see wq_events_claim)
+	for (i = 0; i < nr && i < nchanges; i++)
+	{
+		struct kevent64_s again, gone;
+		if (!(changelist[i].flags & EV_DELETE) || !(rc[i].flags & EV_ERROR) || rc[i].data != EINPROGRESS
+				|| !wq_qos_delete_unclaimed(&changelist[i]))
+			continue;
+		again = ch64[i];
+		again.flags |= EV_ENABLE;
+		sys_kevent64(default_kq, &again, 1, &gone, 1, 0, &zero);
+		rc[i].data = 0;
+	}
 	// x86Sim: a knote stays live until its delete succeeds (or it is not there at all): a
 	// deferred delete (EINPROGRESS) still has its in-flight event to deliver
 	for (i = 0; i < nchanges; i++)
@@ -583,7 +702,9 @@ struct wq_msg
 	unsigned long size;
 	const struct wq_kevent_data* owner;
 	bool used;
+	bool dropped; // no thread will have it: wq_msgs_sweep
 };
+static int wq_msgs_dropped;
 static struct wq_msg* wq_msgs;
 static int wq_msgs_cap;
 static libsimple_lock_t wq_msgs_lock = LIBSIMPLE_LOCK_INITIALIZER;
@@ -593,9 +714,23 @@ static bool wq_msg_is(const struct kevent_qos_s* ev)
 	return ev->filter == EVFILT_MACHPORT && ev->fflags == 0 /* MACH_MSG_SUCCESS */ && ev->ext[0] != 0 && ev->ext[1] != 0;
 }
 
+// A message that no thread will be handed was received all the same: its reply right must go (its sender then hears that
+// there will be no reply), as it does on XNU, where the message stays in its port and goes with it. Messages with
+// descriptors are not received here (MACH_RCV_TOO_LARGE).
+static void wq_msg_give_up(const mach_msg_header_t* hdr)
+{
+	extern kern_return_t mach_port_deallocate(mach_port_t, mach_port_t);
+
+	if (hdr->msgh_remote_port != MACH_PORT_NULL && hdr->msgh_remote_port != MACH_PORT_DEAD)
+		mach_port_deallocate(mach_task_self(), hdr->msgh_remote_port);
+	if (hdr->msgh_voucher_port != MACH_PORT_NULL && MACH_MSGH_BITS_VOUCHER(hdr->msgh_bits) != 0)
+		mach_port_deallocate(mach_task_self(), hdr->msgh_voucher_port);
+}
+
 static void wq_msg_free_locked(struct wq_msg* msg)
 {
 	msg->used = false;
+	msg->dropped = false;
 	msg->owner = NULL;
 	if (msg->size > WQ_MSG_KEEP)
 	{
@@ -665,7 +800,7 @@ static void wq_msg_copy(struct kevent_qos_s* ev)
 		__simple_printf("kevent workq: no memory to copy a mach message\n");
 }
 
-// The copy of an event that no thread will be handed
+// An event that no thread will be handed: its message is given up by wq_msgs_sweep
 static void wq_msg_drop(const struct kevent_qos_s* ev)
 {
 	int i;
@@ -675,13 +810,41 @@ static void wq_msg_drop(const struct kevent_qos_s* ev)
 	libsimple_lock_lock(&wq_msgs_lock);
 	for (i = 0; i < wq_msgs_cap; i++)
 	{
-		if (wq_msgs[i].used && wq_msgs[i].owner == NULL && wq_msgs[i].buf == (void*) (uintptr_t) ev->ext[0])
+		if (wq_msgs[i].used && !wq_msgs[i].dropped && wq_msgs[i].buf == (void*) (uintptr_t) ev->ext[0])
 		{
-			wq_msg_free_locked(&wq_msgs[i]);
+			wq_msgs[i].dropped = true;
+			wq_msgs[i].owner = NULL;
+			__atomic_add_fetch(&wq_msgs_dropped, 1, __ATOMIC_RELAXED);
 			break;
 		}
 	}
 	libsimple_lock_unlock(&wq_msgs_lock);
+}
+
+// Gives up the dropped messages, each once. Called with no lock held: giving up a right is a call to the server
+static void wq_msgs_sweep(void)
+{
+	while (__atomic_load_n(&wq_msgs_dropped, __ATOMIC_RELAXED) > 0)
+	{
+		mach_msg_header_t hdr;
+		bool found = false;
+		int i;
+
+		libsimple_lock_lock(&wq_msgs_lock);
+		for (i = 0; i < wq_msgs_cap && !found; i++)
+		{
+			if (!wq_msgs[i].used || !wq_msgs[i].dropped)
+				continue;
+			memcpy(&hdr, wq_msgs[i].buf, sizeof(hdr));
+			wq_msg_free_locked(&wq_msgs[i]);
+			__atomic_sub_fetch(&wq_msgs_dropped, 1, __ATOMIC_RELAXED);
+			found = true;
+		}
+		libsimple_lock_unlock(&wq_msgs_lock);
+		if (!found)
+			return;
+		wq_msg_give_up(&hdr);
+	}
 }
 
 // The copies of the messages of events handed to the thread of `owner` are its until it returns that batch
@@ -725,6 +888,7 @@ static void wq_batch_returned(struct wq_kevent_data* data)
 {
 	struct wq_batch_slot* slot = (struct wq_batch_slot*) ((char*) data - offsetof(struct wq_batch_slot, data));
 	int n = data->nevents;
+	__atomic_store_n(&data->run, 0, __ATOMIC_RELEASE);
 	WQDBG("kevent thread returned %d changes\n", n);
 	wq_msgs_returned(data);
 	if (n > WQ_KEVENT_RETURN_MAX)
@@ -768,6 +932,7 @@ static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
 		else
 			wq_msg_drop(&events[i]);
 	}
+	wq_msgs_sweep();
 	if (m == 0)
 	{
 		libsimple_lock_lock(&wq_batch_lock);
@@ -783,6 +948,7 @@ static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
 		.sem = 0,
 		.capacity = WQ_KEVENT_RETURN_MAX,
 		.returned = wq_batch_returned,
+		.run = wq_batch_new_run(),
 	};
 	wq_msgs_hand(slot->events, m, &slot->data);
 	sys_workq_kernreturn(WQOPS_QUEUE_REQTHREAD_FOR_KEVENT, &slot->data, 1, priority);
@@ -867,6 +1033,8 @@ static void* wq_kevent_manager(void* unused)
 			if (!wq_qos_route(&ev, &workloop))
 			{
 				wq_dbg_event(&ev64[i], false, 0, 0);
+				if (wq_msg_is(&ev)) // (in the knote's buffer, not copied yet)
+					wq_msg_give_up((const mach_msg_header_t*) (uintptr_t) ev.ext[0]);
 				continue;
 			}
 			wq_dbg_event(&ev64[i], true, ev.qos, workloop);
@@ -938,8 +1106,10 @@ static long kevent_qos_workq_async(const struct kevent_qos_s* changelist, int nc
 		struct kevent64_s* ev64 = __builtin_alloca((nevents - nout) * sizeof(struct kevent64_s));
 		int n = sys_kevent64(default_kq, NULL, 0, ev64, nevents - nout, 0, &zero);
 
+		int first = nout;
 		for (i = 0; i < n; i++)
 			kevent_64_to_qos(&ev64[i], &eventlist[nout++]);
+		nout = first + wq_events_claim(&eventlist[first], nout - first, NULL);
 	}
 	return nout;
 }
@@ -1145,19 +1315,28 @@ static bool wl_bind_locked(struct workloop* wl)
 		ev->flags &= ~(EV_ADD | EV_DELETE | EV_ERROR | EV_RECEIPT);
 		ev->data = 0;
 	}
-	queued = wl->npending < WL_EVENTS ? wl->npending : WL_EVENTS;
-	wl_take_locked(wl, &wl->batch.events[n], queued);
-	n += queued;
-	wq_msgs_hand(wl->batch.events, n, &wl->data);
-
 	wl->batch.id = wl->id;
 	wl->data = (struct wq_kevent_data) {
 		.events = wl->batch.events,
-		.nevents = n,
 		.workloop = 1,
 		.capacity = WL_EVENTS + 1,
 		.returned = wl_returned,
+		.run = wq_batch_new_run(),
 	};
+	do
+	{
+		queued = wl->npending < WL_EVENTS ? wl->npending : WL_EVENTS;
+		wl_take_locked(wl, &wl->batch.events[n], queued);
+		n += wq_events_claim(&wl->batch.events[n], queued, &wl->data);
+	}
+	while (n == 0 && wl->npending > 0);
+	if (n == 0)
+	{
+		wl->data.run = 0;
+		return false; // (their knotes were all deleted)
+	}
+	wq_msgs_hand(wl->batch.events, n, &wl->data);
+	wl->data.nevents = n;
 	wl->servicing = true;
 	WLTRACE("bind 0x%llx: %d events (request %d)\n", (unsigned long long) wl->id, n, deliver_request);
 	return true;
@@ -1203,6 +1382,7 @@ static void wl_post_event(uint64_t id, const struct kevent_qos_s* ev)
 	{
 		libsimple_lock_unlock(&wl_lock);
 		wq_msg_drop(ev);
+		wq_msgs_sweep();
 		return;
 	}
 	wl = wl_get_locked(id);
@@ -1217,6 +1397,7 @@ static void wl_post_event(uint64_t id, const struct kevent_qos_s* ev)
 	else
 		wq_msg_drop(ev);
 	libsimple_lock_unlock(&wl_lock);
+	wq_msgs_sweep();
 
 	if (request)
 		wl_request_thread(wl);
@@ -1231,6 +1412,7 @@ static void wl_returned(struct wq_kevent_data* data)
 	bool request;
 
 	WLTRACE("return 0x%llx: %d changes\n", (unsigned long long) wl->id, n);
+	__atomic_store_n(&data->run, 0, __ATOMIC_RELEASE);
 	wq_msgs_returned(data);
 	// x86Sim: XNU applies the changes a servicer returns (KEVENT_FLAG_PARKING) and hands
 	// their errors back to it, e.g. an ESTALE "leave" that libdispatch then redrives. They
@@ -1262,6 +1444,7 @@ static void wl_returned(struct wq_kevent_data* data)
 	wl->servicing = false;
 	request = wl_bind_locked(wl);
 	libsimple_lock_unlock(&wl_lock);
+	wq_msgs_sweep();
 
 	if (request)
 		wl_request_thread(wl);
@@ -1442,19 +1625,24 @@ long sys_kevent_id(unsigned long long id, const struct kevent_qos_s *changelist,
 		if (is_sync_ipc(ch))
 			err = 0;
 		else if (ch->filter == EVFILT_WORKLOOP)
+		{
 			err = wl_change(id, ch);
+			wq_msgs_sweep();
+		}
 		else
 		{
 			struct kevent64_s rc;
 			int nr = wq_apply_changes(ch, 1, &rc, id);
 			err = nr < 0 ? -nr : ((nr > 0 && (rc.flags & EV_ERROR)) ? rc.data : 0);
-			if (ch->flags & (EV_DELETE | EV_DISABLE))
+			// (a deferred delete's event is with a thread already: see wq_events_claim)
+			if ((ch->flags & (EV_DELETE | EV_DISABLE)) && err != EINPROGRESS)
 			{
 				libsimple_lock_lock(&wl_lock);
 				struct workloop* wl = wl_get_locked(id);
 				if (wl != NULL)
 					wl_purge_locked(wl, ch);
 				libsimple_lock_unlock(&wl_lock);
+				wq_msgs_sweep();
 			}
 		}
 
@@ -1481,10 +1669,12 @@ long sys_kevent_id(unsigned long long id, const struct kevent_qos_s *changelist,
 		{
 			int n = wl->npending < nevents - nout ? wl->npending : nevents - nout;
 			wl_take_locked(wl, &eventlist[nout], n);
+			n = wq_events_claim(&eventlist[nout], n, wl->data.run != 0 ? &wl->data : NULL);
 			wq_msgs_hand(&eventlist[nout], n, &wl->data); // (its servicer's until it returns its batch)
 			nout += n;
 		}
 		libsimple_lock_unlock(&wl_lock);
+		wq_msgs_sweep();
 	}
 	return nout;
 }

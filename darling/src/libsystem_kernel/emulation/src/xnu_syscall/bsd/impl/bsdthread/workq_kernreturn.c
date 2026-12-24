@@ -169,6 +169,19 @@ static struct wq_kevent_data* wq_event_inflight_take(const void* events)
 	return ev;
 }
 
+// A new thread starts on the batch with these events: how many of them are still to be handled
+int wq_events_start(const void* events, int n)
+{
+	struct wq_kevent_data* batch = NULL;
+	int i;
+	libsimple_lock_lock(&wq_events_inflight_lock);
+	for (i = 0; i < WQ_INFLIGHT_MAX && batch == NULL; i++)
+		if (wq_events_inflight[i] != NULL && wq_events_inflight[i]->events == events)
+			batch = wq_events_inflight[i];
+	libsimple_lock_unlock(&wq_events_inflight_lock);
+	return batch != NULL ? wq_batch_claim(batch) : n;
+}
+
 static void rpc_guard(int fd) {
 	guard_entry_options_t options;
 	options.close = __dserver_close_socket;
@@ -611,7 +624,10 @@ wakeup: // we actually want to go back into the thread to do work
 			// __simple_printf("Thread %d woken up, prio=%d\n", thread_self, me.flags & WQ_FLAG_THREAD_PRIOMASK);
 
 			if (me.event)
+			{
 				wq_event_pending = me.event;
+				wq_batch_claim(me.event);
+			}
 
 resume_thread: // we want the thread to resume, but it might be just to die
 			// reset stack and call entry point again with WQ_FLAG_THREAD_REUSE
