@@ -31,8 +31,10 @@
 // inode by number, so we answer for the IDs this process has seen through getattrlist
 // (ATTR_CMN_FILEID/OBJID, CMNEXT_LINKID), which is what CoreServicesInternal resolves (file
 // reference URLs, FSNode). Unknown IDs fail with ENOENT as for a deleted file.
-#define FSGP_SLOTS 256
 #define FSGP_PATH 1024
+
+// this process's own, used only where the shared table (below) can't be had
+#define FSGP_SLOTS 256
 
 static struct fsgp_entry
 {
@@ -63,73 +65,214 @@ static unsigned int fsgp_slot(unsigned int dev, unsigned long long ino)
 // A bookmark that Safari makes for WebKit's cache directory is resolved in the GPU process; with only the
 // per-process cache that failed, CoreServicesInternal took the directory for an iCloud document that isn't
 // downloaded (its parent is reachable) and waited in DownloadCloudDocumentSync for ever (Safari then killed
-// the GPU process, over and over). /private/var/db/x86sim-fileids, 16384 slots of 512 bytes, last writer wins;
-// a hit is used only if the path still has that ID.
-#define FSGP_SH_SLOTS 16384
-#define FSGP_SH_PATH 496
-struct fsgp_shared
+// the GPU process, over and over). A hit is used only if the path still has that ID.
+//
+// It holds about a million IDs. It had 16384 slots, one for each hash and the last writer's: Spotlight's walk of the
+// disk after a boot hands out far more, so an ID that a daemon had kept stopped resolving within seconds. A macOS that
+// had been up for half a minute no longer knew its scripting components' names (`osascript -l JavaScript`: "no such
+// component"), whose files coreservicesd names by ID.
+//
+// /private/var/db/x86sim-fileids-2, sparse: the paths are records in a log that wraps, and an index of sets of eight
+// ways points at them; in a full set the oldest record makes way. A record is never changed. Moving a directory changes
+// the paths of all under it: the move is written down, and applied to a record older than it when that is looked up.
+#define FSGP_LOG_SIZE (256ull << 20)
+#define FSGP_SETS (1u << 17)
+#define FSGP_WAYS 8
+#define FSGP_MOVES 4096
+#define FSGP_BUSY (~0ull)
+
+struct fsgp_record
 {
+	unsigned long long pos; // its own, which a reader compares: the log may have wrapped over it
+	unsigned long long ino;
 	unsigned int dev;
 	unsigned int len;
-	unsigned long long ino;
-	char path[FSGP_SH_PATH];
+	char path[];
 };
-static struct fsgp_shared* fsgp_sh;
-static int fsgp_sh_state; // 0 not tried, 1 mapped, -1 unavailable
 
-static struct fsgp_shared* fsgp_shared_table(void)
+struct fsgp_way
 {
-	int st = __atomic_load_n(&fsgp_sh_state, __ATOMIC_ACQUIRE);
+	unsigned long long ino; // 0: free; FSGP_BUSY: being written
+	unsigned long long pos;
+};
+
+struct fsgp_moved
+{
+	unsigned long long number; // its own + 1, once it is whole
+	unsigned long long pos;    // the log's end when it was written: the records before it are older
+	unsigned int dev;
+	unsigned int swap;         // RENAME_SWAP: what was under newpath is under oldpath now, too
+	char oldpath[FSGP_PATH];
+	char newpath[FSGP_PATH];
+};
+
+struct fsgp_table
+{
+	unsigned long long end;   // of the log: it only grows, and a record is at its position modulo the log's size
+	unsigned long long moves; // written so far
+	char pad[4096 - 2 * sizeof(unsigned long long)];
+	struct fsgp_moved moved[FSGP_MOVES];
+	struct fsgp_way way[FSGP_SETS][FSGP_WAYS];
+	char log[FSGP_LOG_SIZE] __attribute__((aligned(4096)));
+};
+static struct fsgp_table* fsgp_table;
+static int fsgp_table_state; // 0 not tried, 1 mapped, -1 unavailable
+
+static struct fsgp_table* fsgp_shared_table(void)
+{
+	int st = __atomic_load_n(&fsgp_table_state, __ATOMIC_ACQUIRE);
 	if (st)
-		return st > 0 ? fsgp_sh : NULL;
-	int fd = sys_open("/private/var/db/x86sim-fileids", 0x0002 /* O_RDWR */ | 0x0200 /* O_CREAT */ | 0x01000000 /* O_CLOEXEC */, 0666);
+		return st > 0 ? fsgp_table : NULL;
+	int fd = sys_open("/private/var/db/x86sim-fileids-2", 0x0002 /* O_RDWR */ | 0x0200 /* O_CREAT */ | 0x01000000 /* O_CLOEXEC */, 0666);
 	void* m = (void*) -1;
 	if (fd >= 0)
 	{
-		unsigned long size = FSGP_SH_SLOTS * sizeof(struct fsgp_shared);
-		if (sys_ftruncate(fd, size) == 0)
-			m = sys_mmap(NULL, size, 3 /* PROT_READ|PROT_WRITE */, 1 /* MAP_SHARED */, fd, 0);
+		if (sys_ftruncate(fd, sizeof(struct fsgp_table)) == 0)
+			m = sys_mmap(NULL, sizeof(struct fsgp_table), 3 /* PROT_READ|PROT_WRITE */, 1 /* MAP_SHARED */, fd, 0);
 		sys_close(fd);
 	}
 	if (m == (void*) -1 || (unsigned long) m > (unsigned long) -4096)
 	{
-		__atomic_store_n(&fsgp_sh_state, -1, __ATOMIC_RELEASE);
+		__atomic_store_n(&fsgp_table_state, -1, __ATOMIC_RELEASE);
 		return NULL;
 	}
-	fsgp_sh = m;
-	__atomic_store_n(&fsgp_sh_state, 1, __ATOMIC_RELEASE);
-	return fsgp_sh;
+	fsgp_table = m;
+	__atomic_store_n(&fsgp_table_state, 1, __ATOMIC_RELEASE);
+	return fsgp_table;
 }
 
-static unsigned int fsgp_sh_slot(unsigned int dev, unsigned long long ino)
+static struct fsgp_way* fsgp_set(struct fsgp_table* t, unsigned int dev, unsigned long long ino)
 {
 	unsigned long long h = (ino ^ ((unsigned long long) dev << 40)) * 0x9E3779B97F4A7C15ull;
-	return (unsigned int) (h >> 40) % FSGP_SH_SLOTS;
+	return t->way[(h >> 40) % FSGP_SETS];
+}
+
+static struct fsgp_record* fsgp_record_at(struct fsgp_table* t, unsigned long long pos)
+{
+	return (struct fsgp_record*) &t->log[pos % FSGP_LOG_SIZE];
+}
+
+// the path of the record at pos in out (FSGP_PATH bytes), if it is still there and (dev, ino)'s
+static int fsgp_read(struct fsgp_table* t, unsigned long long pos, unsigned int dev, unsigned long long ino, char* out)
+{
+	const struct fsgp_record* r = fsgp_record_at(t, pos);
+	if (__atomic_load_n(&r->pos, __ATOMIC_ACQUIRE) != pos || r->ino != ino || r->dev != dev)
+		return -1;
+	unsigned int len = r->len;
+	if (!len || len >= FSGP_PATH)
+		return -1;
+	for (unsigned int i = 0; i < len; i++)
+		out[i] = r->path[i];
+	out[len] = 0;
+	// (written over meanwhile? what was read is then no path of this ID)
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	return __atomic_load_n(&r->pos, __ATOMIC_RELAXED) == pos ? 0 : -1;
+}
+
+// (dev, ino)'s newest record: its path in out, its position in *pos
+static int fsgp_find(struct fsgp_table* t, unsigned int dev, unsigned long long ino, char* out, unsigned long long* pos)
+{
+	const struct fsgp_way* set = fsgp_set(t, dev, ino);
+	char path[FSGP_PATH];
+	int found = 0;
+	if (!ino || ino == FSGP_BUSY)
+		return -1;
+	for (int i = 0; i < FSGP_WAYS; i++)
+	{
+		if (__atomic_load_n(&set[i].ino, __ATOMIC_ACQUIRE) != ino)
+			continue;
+		unsigned long long at = __atomic_load_n(&set[i].pos, __ATOMIC_ACQUIRE);
+		if ((found && at < *pos) || fsgp_read(t, at, dev, ino, path) < 0)
+			continue;
+		found = 1;
+		*pos = at;
+		for (__SIZE_TYPE__ k = 0, len = __simple_strlen(path); k <= len; k++)
+			out[k] = path[k];
+	}
+	return found ? 0 : -1;
+}
+
+static int fsgp_same(const char* a, const char* b)
+{
+	while (*a && *a == *b)
+		a++, b++;
+	return *a == *b;
+}
+
+static void fsgp_add(struct fsgp_table* t, unsigned int dev, unsigned long long ino, const char* path, __SIZE_TYPE__ len)
+{
+	char known[FSGP_PATH];
+	unsigned long long pos = 0;
+	unsigned long long end = __atomic_load_n(&t->end, __ATOMIC_ACQUIRE);
+	// known already, and not soon written over
+	if (fsgp_find(t, dev, ino, known, &pos) == 0 && fsgp_same(known, path) && end - pos < FSGP_LOG_SIZE / 2)
+		return;
+
+	unsigned long long size = (sizeof(struct fsgp_record) + len + 1 + 7) & ~7ull;
+	do
+	{
+		pos = end;
+		if (pos % FSGP_LOG_SIZE + size > FSGP_LOG_SIZE) // whole, so from the log's start
+			pos += FSGP_LOG_SIZE - pos % FSGP_LOG_SIZE;
+	} while (!__atomic_compare_exchange_n(&t->end, &end, pos + size, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+	struct fsgp_record* r = fsgp_record_at(t, pos);
+	__atomic_store_n(&r->pos, FSGP_BUSY, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	r->ino = ino;
+	r->dev = dev;
+	r->len = (unsigned int) len;
+	for (__SIZE_TYPE__ i = 0; i <= len; i++)
+		r->path[i] = path[i];
+	__atomic_store_n(&r->pos, pos, __ATOMIC_RELEASE);
+
+	struct fsgp_way* set = fsgp_set(t, dev, ino);
+	for (;;)
+	{
+		// its own way, else a free one, else the oldest. (A way left busy by a program that was killed there is lost,
+		// one of eight, unless all are.)
+		struct fsgp_way* w = NULL;
+		unsigned long long was = 0;
+		for (int i = 0; i < FSGP_WAYS; i++)
+		{
+			unsigned long long is = __atomic_load_n(&set[i].ino, __ATOMIC_ACQUIRE);
+			if (is == FSGP_BUSY)
+				continue;
+			if (is == ino)
+			{
+				w = &set[i];
+				was = is;
+				break;
+			}
+			if (!w || (was && (!is || __atomic_load_n(&set[i].pos, __ATOMIC_RELAXED) < __atomic_load_n(&w->pos, __ATOMIC_RELAXED))))
+			{
+				w = &set[i];
+				was = is;
+			}
+		}
+		if (!w)
+		{
+			w = &set[pos / 8 % FSGP_WAYS];
+			was = FSGP_BUSY;
+		}
+		if (!__atomic_compare_exchange_n(&w->ino, &was, FSGP_BUSY, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			continue;
+		__atomic_store_n(&w->pos, pos, __ATOMIC_RELEASE);
+		__atomic_store_n(&w->ino, ino, __ATOMIC_RELEASE);
+		return;
+	}
 }
 
 void fsgetpath_remember(unsigned int dev, unsigned long long ino, const char* path)
 {
-	{
-		__SIZE_TYPE__ len = __simple_strlen(path);
-		struct fsgp_shared* t = (ino && len && len < FSGP_SH_PATH) ? fsgp_shared_table() : NULL;
-		if (t)
-		{
-			struct fsgp_shared* e = &t[fsgp_sh_slot(dev, ino)];
-			if (!(e->ino == ino && e->dev == dev && e->len == len))
-			{
-				e->ino = 0;
-				for (__SIZE_TYPE__ i = 0; i <= len; i++)
-					e->path[i] = path[i];
-				e->dev = dev;
-				e->len = (unsigned int) len;
-				__atomic_store_n(&e->ino, ino, __ATOMIC_RELEASE);
-			}
-		}
-	}
-
 	__SIZE_TYPE__ len = __simple_strlen(path);
 	if (!ino || !len || len >= FSGP_PATH)
 		return;
+	struct fsgp_table* t = fsgp_shared_table();
+	if (t)
+	{
+		fsgp_add(t, dev, ino, path, len);
+		return;
+	}
 	struct fsgp_entry* e = &fsgp_cache[fsgp_slot(dev, ino)];
 	fsgp_acquire();
 	e->dev = dev;
@@ -164,13 +307,11 @@ static int fsgp_guest_path(int ldfd, const char* lpath, char* out, unsigned long
 // whether (dev, ino) has a remembered path, in the shared table or this process's cache
 static int fsgp_known(unsigned int dev, unsigned long long ino)
 {
-	struct fsgp_shared* t = ino ? fsgp_shared_table() : NULL;
+	struct fsgp_table* t = fsgp_shared_table();
+	char path[FSGP_PATH];
+	unsigned long long pos;
 	if (t)
-	{
-		struct fsgp_shared* e = &t[fsgp_sh_slot(dev, ino)];
-		if (__atomic_load_n(&e->ino, __ATOMIC_ACQUIRE) == ino && e->dev == dev)
-			return 1;
-	}
+		return fsgp_find(t, dev, ino, path, &pos) == 0;
 	struct fsgp_entry* e = &fsgp_cache[fsgp_slot(dev, ino)];
 	fsgp_acquire();
 	int known = ino && e->ino == ino && e->dev == dev;
@@ -234,38 +375,67 @@ static const struct fsgp_move* fsgp_match(const struct fsgp_move* m, int n, unsi
 	return NULL;
 }
 
-// rewrite every remembered path under the moved directories. Each entry is rewritten at most once, by the first move
-// that holds it: with RENAME_SWAP the two moves are A -> B and B -> A, and a second pass would undo the first
+// writes a directory's move down (with RENAME_SWAP the second, m[1], is the first's reverse)
+static void fsgp_note_move(struct fsgp_table* t, const struct fsgp_move* m, int n)
+{
+	unsigned long long number = __atomic_fetch_add(&t->moves, 1, __ATOMIC_ACQ_REL);
+	struct fsgp_moved* w = &t->moved[number % FSGP_MOVES];
+	__atomic_store_n(&w->number, 0, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	w->pos = __atomic_load_n(&t->end, __ATOMIC_ACQUIRE);
+	w->dev = m->dev;
+	w->swap = n > 1;
+	for (__SIZE_TYPE__ i = 0, len = __simple_strlen(m->oldpath); i <= len; i++)
+		w->oldpath[i] = m->oldpath[i];
+	for (__SIZE_TYPE__ i = 0, len = __simple_strlen(m->newpath); i <= len; i++)
+		w->newpath[i] = m->newpath[i];
+	__atomic_store_n(&w->number, number + 1, __ATOMIC_RELEASE);
+}
+
+// applies the moves written down since the record at pos to its path. 1 if any changed it
+static int fsgp_follow_moves(struct fsgp_table* t, unsigned int dev, unsigned long long pos, char* path)
+{
+	unsigned long long last = __atomic_load_n(&t->moves, __ATOMIC_ACQUIRE);
+	int changed = 0;
+	for (unsigned long long i = last > FSGP_MOVES ? last - FSGP_MOVES : 0; i < last; i++)
+	{
+		const struct fsgp_moved* w = &t->moved[i % FSGP_MOVES];
+		if (__atomic_load_n(&w->number, __ATOMIC_ACQUIRE) != i + 1 || w->pos <= pos || w->dev != dev)
+			continue;
+		char oldpath[FSGP_PATH], newpath[FSGP_PATH], moved[FSGP_PATH];
+		for (int k = 0; k < FSGP_PATH; k++)
+			oldpath[k] = w->oldpath[k], newpath[k] = w->newpath[k];
+		oldpath[FSGP_PATH - 1] = newpath[FSGP_PATH - 1] = 0;
+		int n = w->swap ? 2 : 1;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&w->number, __ATOMIC_RELAXED) != i + 1)
+			continue;
+		struct fsgp_move m[2] = {
+			{ dev, __simple_strlen(oldpath), oldpath, newpath },
+			{ dev, __simple_strlen(newpath), newpath, oldpath },
+		};
+		const struct fsgp_move* mv = fsgp_match(m, n, dev, path, __simple_strlen(path));
+		if (!mv || fsgp_rebase(moved, sizeof(moved), path, mv->oldlen, mv->newpath) < 0)
+			continue;
+		for (__SIZE_TYPE__ k = 0, len = __simple_strlen(moved); k <= len; k++)
+			path[k] = moved[k];
+		changed = 1;
+	}
+	return changed;
+}
+
+// the remembered paths under the moved directories: noted in the shared table; rewritten in this process's own, each
+// at most once, by the first move that holds it: with RENAME_SWAP the two moves are A -> B and B -> A, and a second
+// pass would undo the first
 static void fsgp_move_dirs(const struct fsgp_move* m, int n)
 {
 	if (!n)
 		return;
-	struct fsgp_shared* t = fsgp_shared_table();
-	for (unsigned int i = 0; t && i < FSGP_SH_SLOTS; i++)
+	struct fsgp_table* t = fsgp_shared_table();
+	if (t)
 	{
-		struct fsgp_shared* e = &t[i];
-		unsigned long long ino = __atomic_load_n(&e->ino, __ATOMIC_ACQUIRE);
-		if (!ino)
-			continue;
-		unsigned int dev = e->dev, len = e->len;
-		if (len < 2 || len >= FSGP_SH_PATH)
-			continue;
-		char old[FSGP_SH_PATH], moved[FSGP_SH_PATH];
-		for (unsigned int k = 0; k < len; k++)
-			old[k] = e->path[k];
-		old[len] = 0;
-		const struct fsgp_move* mv = fsgp_match(m, n, dev, old, len);
-		if (!mv || fsgp_rebase(moved, sizeof(moved), old, mv->oldlen, mv->newpath) < 0)
-			continue;
-		// the shared slot only (as fsgetpath_remember stores it), still holding the entry we read
-		if (__atomic_load_n(&e->ino, __ATOMIC_ACQUIRE) != ino || e->dev != dev)
-			continue;
-		__SIZE_TYPE__ mlen = __simple_strlen(moved);
-		e->ino = 0;
-		for (__SIZE_TYPE__ k = 0; k <= mlen; k++)
-			e->path[k] = moved[k];
-		e->len = (unsigned int) mlen;
-		__atomic_store_n(&e->ino, ino, __ATOMIC_RELEASE);
+		fsgp_note_move(t, m, n);
+		return;
 	}
 	fsgp_acquire();
 	for (unsigned int i = 0; i < FSGP_SLOTS; i++)
@@ -411,70 +581,59 @@ void fsgetpath_docid_drop(int ldfd, const char* lpath, const struct fsgp_docid* 
 	x86sim_bsdflags_unlock(lk);
 }
 
+// whether what is at path now is the object: a file that was deleted (or replaced by a rename over it) has an ID that
+// resolves to nothing, not to whatever has its path, and inodes get reused. A document id (getattrlist
+// ATTR_CMN_DOCUMENT_ID) is the inode's low 32 bits
+static int fsgp_is(const char* path, unsigned int dev, unsigned long long objid)
+{
+	darling_stat64_t st;
+	return sys_lstat64(path, &st) == 0 && (unsigned int) st.st_dev == dev &&
+			(st.st_ino == objid || (objid <= 0xffffffffull && (uint32_t) st.st_ino == objid) || fsgp_docid_is(path, &st, objid));
+}
+
 long sys_fsgetpath(const char* buf, unsigned long size, void* fsid, unsigned long long objid)
 {
 	if (!buf || !fsid)
 		return -EFAULT;
 	unsigned int dev = ((unsigned int*) fsid)[0];
-	struct fsgp_entry* e = &fsgp_cache[fsgp_slot(dev, objid)];
 	long rv = -ENOENT;
 	char hit[FSGP_PATH];
 	hit[0] = 0;
-	fsgp_acquire();
-	if (e->ino == objid && e->dev == dev)
+	struct fsgp_table* t = fsgp_shared_table();
+	unsigned long long pos;
+	if (t)
 	{
-		__SIZE_TYPE__ len = __simple_strlen(e->path);
-		for (__SIZE_TYPE__ i = 0; i <= len; i++)
-			hit[i] = e->path[i];
+		if (fsgp_find(t, dev, objid, hit, &pos) < 0)
+			hit[0] = 0;
+		else if (!fsgp_is(hit, dev, objid))
+		{
+			if (fsgp_follow_moves(t, dev, pos, hit) && fsgp_is(hit, dev, objid))
+				fsgetpath_remember(dev, objid, hit);
+			else
+				hit[0] = 0;
+		}
 	}
-	fsgp_release();
-	// x86Sim: re-checked with lstat like a shared hit. Unchecked, the ID of a file that was deleted (or replaced by a
-	// rename over it) resolved to whatever now has its path, and an object renamed by another process to its old path
+	else
+	{
+		struct fsgp_entry* e = &fsgp_cache[fsgp_slot(dev, objid)];
+		fsgp_acquire();
+		if (objid && e->ino == objid && e->dev == dev)
+		{
+			for (__SIZE_TYPE__ i = 0, len = __simple_strlen(e->path); i <= len; i++)
+				hit[i] = e->path[i];
+		}
+		fsgp_release();
+		if (hit[0] && !fsgp_is(hit, dev, objid))
+			hit[0] = 0;
+	}
 	if (hit[0])
 	{
-		darling_stat64_t st;
-		if (sys_lstat64(hit, &st) == 0 && (st.st_ino == objid || (objid <= 0xffffffffull && (uint32_t) st.st_ino == objid) || fsgp_docid_is(hit, &st, objid)) && (unsigned int) st.st_dev == dev)
-		{
-			__SIZE_TYPE__ len = __simple_strlen(hit);
-			if (len + 1 > size)
-				rv = -ENOSPC;
-			else
-			{
-				for (__SIZE_TYPE__ i = 0; i <= len; i++)
-					((char*) buf)[i] = hit[i];
-				rv = len + 1;
-			}
-		}
-	}
-	if (rv == -ENOENT)
-	{
-		struct fsgp_shared* t = fsgp_shared_table();
-		if (t)
-		{
-			struct fsgp_shared* e = &t[fsgp_sh_slot(dev, objid)];
-			char tmp[FSGP_SH_PATH];
-			unsigned int len = e->len;
-			if (__atomic_load_n(&e->ino, __ATOMIC_ACQUIRE) == objid && e->dev == dev && len < FSGP_SH_PATH)
-			{
-				for (unsigned int i = 0; i < len; i++)
-					tmp[i] = e->path[i];
-				tmp[len] = 0;
-				darling_stat64_t st;
-				// still the same object (a writer may have changed the slot meanwhile, inodes get reused); a document id
-				// (getattrlist ATTR_CMN_DOCUMENT_ID) is the inode's low 32 bits
-				if (e->ino == objid && sys_lstat64(tmp, &st) == 0 && (st.st_ino == objid || (objid <= 0xffffffffull && (uint32_t) st.st_ino == objid) || fsgp_docid_is(tmp, &st, objid)) && (unsigned int) st.st_dev == dev)
-				{
-					if (len + 1 > size)
-						rv = -ENOSPC;
-					else
-					{
-						for (unsigned int i = 0; i <= len; i++)
-							((char*) buf)[i] = tmp[i];
-						rv = len + 1;
-					}
-				}
-			}
-		}
+		__SIZE_TYPE__ len = __simple_strlen(hit);
+		if (len + 1 > size)
+			return -ENOSPC;
+		for (__SIZE_TYPE__ i = 0; i <= len; i++)
+			((char*) buf)[i] = hit[i];
+		return len + 1;
 	}
 	if (rv == -ENOENT && objid == 2)
 		rv = fsgetpath_volume_root(buf, size, dev);
@@ -486,22 +645,18 @@ long sys_fsgetpath(const char* buf, unsigned long size, void* fsid, unsigned lon
 // is found from any path of that device the table knows, walking up while the parent is on the same device.
 static long fsgetpath_volume_root(const char* buf, unsigned long size, unsigned int dev)
 {
-	struct fsgp_shared* t = fsgp_shared_table();
+	struct fsgp_table* t = fsgp_shared_table();
 	if (!t)
 		return -ENOENT;
-	char path[FSGP_SH_PATH];
+	char path[FSGP_PATH];
 	int found = 0;
-	for (unsigned int i = 0; i < FSGP_SH_SLOTS && !found; i++)
+	for (unsigned int i = 0; i < FSGP_SETS * FSGP_WAYS && !found; i++)
 	{
-		struct fsgp_shared* e = &t[i];
-		unsigned int len = e->len;
-		if (!__atomic_load_n(&e->ino, __ATOMIC_ACQUIRE) || e->dev != dev || len == 0 || len >= FSGP_SH_PATH || e->path[0] != '/')
-			continue;
-		for (unsigned int k = 0; k < len; k++)
-			path[k] = e->path[k];
-		path[len] = 0;
+		const struct fsgp_way* w = &t->way[i / FSGP_WAYS][i % FSGP_WAYS];
+		unsigned long long ino = __atomic_load_n(&w->ino, __ATOMIC_ACQUIRE);
 		darling_stat64_t st;
-		found = sys_lstat64(path, &st) == 0 && (unsigned int) st.st_dev == dev;
+		found = ino && ino != FSGP_BUSY && fsgp_read(t, __atomic_load_n(&w->pos, __ATOMIC_ACQUIRE), dev, ino, path) == 0 &&
+				path[0] == '/' && sys_lstat64(path, &st) == 0 && (unsigned int) st.st_dev == dev;
 	}
 	if (!found)
 		return -ENOENT;
@@ -517,7 +672,7 @@ static long fsgetpath_volume_root(const char* buf, unsigned long size, unsigned 
 				path[0] = '/', path[1] = 0;
 			break;
 		}
-		char parent[FSGP_SH_PATH];
+		char parent[FSGP_PATH];
 		for (__SIZE_TYPE__ k = 0; k < len - 1; k++)
 			parent[k] = path[k];
 		parent[len - 1] = 0;
