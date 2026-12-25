@@ -90,6 +90,9 @@ struct parked_thread
 	TAILQ_ENTRY(parked_thread) entries;
 };
 
+static bool sem_take(int* sem);
+static bool sem_post(int* sem);
+static void sem_wake(int* sem);
 static void list_add(struct parked_thread* head, struct parked_thread* item);
 static void list_remove(struct parked_thread* head, struct parked_thread* item);
 
@@ -247,17 +250,6 @@ static void wq_cap_init(void)
 		__atomic_fetch_sub(&workq_constrained_sem, WQ_MAX_CONSTRAINED_THREADS - 24, __ATOMIC_ACQ_REL);
 }
 
-static int sem_trydown(int* sem)
-{
-	int v = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
-	while (v > 0)
-	{
-		if (__atomic_compare_exchange_n(sem, &v, v - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-			return 1;
-	}
-	return 0;
-}
-
 static void wq_start_one(int flags, struct wq_kevent_data* wq_event);
 
 // x86Sim (Speed 17): on arm64 a constrained request made while the capped constrained pool is full is queued here,
@@ -274,7 +266,7 @@ static void wq_cpend_drain(void)
 	{
 		int f;
 		libsimple_lock_lock(&wq_cpend_lock);
-		if (wq_cpend_n == 0 || !sem_trydown(&workq_constrained_sem))
+		if (wq_cpend_n == 0 || !sem_take(&workq_constrained_sem))
 		{
 			libsimple_lock_unlock(&wq_cpend_lock);
 			return;
@@ -345,7 +337,7 @@ static void wq_pend_drain(void)
 		int f;
 		struct wq_kevent_data* e;
 		libsimple_lock_lock(&wq_pend_lock);
-		if (wq_pend_n == 0 || !sem_trydown(&workq_sem))
+		if (wq_pend_n == 0 || !sem_take(&workq_sem))
 		{
 			libsimple_lock_unlock(&wq_pend_lock);
 			return;
@@ -366,7 +358,7 @@ static void wq_start_one(int flags, struct wq_kevent_data* wq_event)
 		wq_dbg_line("mgr-start", (long) wq_event, flags, workq_sem);
 	libsimple_lock_lock(&wq_pend_lock);
 	// (in order: behind those already waiting)
-	if (wq_pend_n > 0 || !sem_trydown(&workq_sem))
+	if (wq_pend_n > 0 || !sem_take(&workq_sem))
 	{
 		if (wq_pend_n < (int) (sizeof(wq_pend) / sizeof(wq_pend[0])))
 		{
@@ -408,9 +400,12 @@ static void wq_start_one_slot(int flags, struct wq_kevent_data* wq_event)
 			// Dequeue
 			TAILQ_REMOVE(&workq_parked_head, thread, entries);
 
-			// Resume the thread
-			sem_up(&thread->sem);
+			// Resume the thread. (Posted under the lock: it looks there, under it, when its wait times out. Woken after:
+			// it may have seen the post by itself and gone on by then, which leaves an address that nothing sleeps on.)
+			const bool asleep = sem_post(&thread->sem);
 			os_unfair_lock_unlock(&workq_parked_lock);
+			if (asleep)
+				sem_wake(&thread->sem);
 
 			return;
 		}
@@ -710,39 +705,61 @@ resume_thread: // we want the thread to resume, but it might be just to die
 // thread then missed its WQOPS_QUEUE_REQTHREADS wakeup: the request was dropped and the
 // queue it was for (e.g. launchd_sim's after "uncorking domain") ran only when some later
 // event poked the workqueue again. It also took EINTR/EAGAIN from the futex as a post or
-// a timeout. Now the value is never negative, waiters sleep while it is 0, and only
-// ETIMEDOUT ends a wait without taking a post.
+// a timeout. Now only ETIMEDOUT ends a wait without taking a post.
+// The value is the count, or SEM_SLEEPERS: a count of 0 with threads asleep on it. Only a post that finds that makes the
+// system call that wakes them (all: those that find nothing left say again that they sleep). The call used to be made at
+// every post, and a worker makes three as it parks, which nobody waits for.
+#define SEM_SLEEPERS (-1)
+
+static bool sem_take(int* sem)
+{
+	int v = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
+	while (v > 0)
+	{
+		if (__atomic_compare_exchange_n(sem, &v, v - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			return true;
+	}
+	return false;
+}
+
 int sem_down(int* sem, int timeout)
 {
 	struct timespec ts = { timeout, 0 };
 
 	for (;;)
 	{
-		int v = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
-		while (v > 0)
-		{
-			if (__atomic_compare_exchange_n(sem, &v, v - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-				return 1;
-		}
+		if (sem_take(sem))
+			return 1;
 
-		int r = __linux_futex_reterr(sem, FUTEX_WAIT, v, (timeout != -1) ? &ts : NULL, 0, 0);
+		int none = 0;
+		if (!__atomic_compare_exchange_n(sem, &none, SEM_SLEEPERS, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+				&& none != SEM_SLEEPERS)
+			continue;
+
+		int r = __linux_futex_reterr(sem, FUTEX_WAIT, SEM_SLEEPERS, (timeout != -1) ? &ts : NULL, 0, 0);
 		if (r == -ETIMEDOUT)
-		{
-			v = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
-			while (v > 0)
-			{
-				if (__atomic_compare_exchange_n(sem, &v, v - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-					return 1;
-			}
-			return 0;
-		}
+			return sem_take(sem);
 	}
+}
+
+// Adds one to the count; whether sem_wake must follow. (Apart, so that it can follow once the caller's lock is free.)
+static bool sem_post(int* sem)
+{
+	int v = __atomic_load_n(sem, __ATOMIC_RELAXED);
+	while (!__atomic_compare_exchange_n(sem, &v, v == SEM_SLEEPERS ? 1 : v + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+		;
+	return v == SEM_SLEEPERS;
+}
+
+static void sem_wake(int* sem)
+{
+	__linux_futex_reterr(sem, FUTEX_WAKE, 0x7fffffff, NULL, 0, 0);
 }
 
 void sem_up(int* sem)
 {
-	__atomic_add_fetch(sem, 1, __ATOMIC_RELEASE);
-	__linux_futex_reterr(sem, FUTEX_WAKE, 1, NULL, 0, 0);
+	if (sem_post(sem))
+		sem_wake(sem);
 }
 
 #define __PTHREAD_PRIORITY_CBIT_USER_INTERACTIVE 0x20
