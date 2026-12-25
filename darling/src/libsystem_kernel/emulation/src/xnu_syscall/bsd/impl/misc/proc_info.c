@@ -79,12 +79,9 @@ static long _proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int32
 	long basep = 0;
 	int count = 0, max = (buffer && bufsize > 0) ? bufsize / (int)sizeof(int) : 0;
 	int* out = (int*) buffer;
-	static int uid = -1;
 
 	if (type < PROC_ALL_PIDS || type > PROC_KDBG_ONLY)
 		return -EINVAL;
-	if (uid == -1)
-		uid = sys_geteuid();
 
 	fd = sys_open_nocancel("/proc", BSD_O_RDONLY | BSD_O_DIRECTORY, 0);
 	if (fd < 0)
@@ -127,7 +124,11 @@ static long _proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int32
 				}
 			}
 			else if (type == PROC_UID_ONLY || type == PROC_RUID_ONLY)
-				match = (int)typeinfo == uid; // everything in the container runs as one user
+			{
+				int uid, gid, ruid, rgid;
+				darling_proc_owner(p, &uid, &gid, &ruid, &rgid);
+				match = (int)typeinfo == (type == PROC_UID_ONLY ? uid : ruid);
+			}
 			else if (type == PROC_KDBG_ONLY)
 				match = false;
 
@@ -792,8 +793,7 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 	char path[64], stat[1024];
 	char *statptr;
 	const char* elem;
-	static int uid = -1;
-	static int gid = -1;
+	int uid, gid, ruid, rgid;
 
 	struct proc_bsdshortinfo* info = (struct proc_bsdshortinfo*) buffer;
 	if (bufsize < sizeof(*info))
@@ -846,13 +846,11 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 	READELEM();
 	info->pbsi_pgid = __simple_atoi(elem, NULL);
 
-	if (uid == -1)
-	{
-		uid = sys_geteuid();
-		gid = sys_getegid();
-	}
-	info->pbsi_uid = info->pbsi_ruid = info->pbsi_svuid = uid;
-	info->pbsi_gid = info->pbsi_rgid = info->pbsi_svgid = gid;
+	darling_proc_owner(pid, &uid, &gid, &ruid, &rgid);
+	info->pbsi_uid = info->pbsi_svuid = uid;
+	info->pbsi_gid = info->pbsi_svgid = gid;
+	info->pbsi_ruid = ruid;
+	info->pbsi_rgid = rgid;
 
 	// 32/64 bit detection
 	bool is_64_bit;

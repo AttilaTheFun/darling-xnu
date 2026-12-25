@@ -12,6 +12,10 @@ void skip_stat_elems(char** buf, int count);
 bool darling_proc_name(int pid, const char* comm, char* dst, int maxlen);
 bool proc_start_time(uint64_t starttime, uint64_t* sec, uint64_t* usec);
 
+// juicebox: a process's effective and real user and group. Linux runs every process as root and only the server knows
+// them; those of one that the server doesn't know (it has ended, or isn't macOS') are root's.
+void darling_proc_owner(int pid, int* uid, int* gid, int* ruid, int* rgid);
+
 // The macOS process name: the basename of the process's executable, truncated to
 // fit `size` (a NUL is always written). Returns false when no name is known
 // (e.g. host processes); callers then keep the Linux comm.
