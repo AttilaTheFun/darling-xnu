@@ -25,6 +25,8 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/write.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/mkdir.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/misc/csops.h>
 #include <stdint.h>
 #include <sys/errno.h>
 
@@ -170,10 +172,70 @@ void x86sim_jetsam_spawned(int priority)
 	js_write(pid, &st);
 }
 
-// x86Sim: memorystatus_control (440). Every command succeeds and queries report nothing (0 bytes), as before
+#define CS_OPS_ENTITLEMENTS_BLOB 7
+#define ENTITLEMENTS_MAX (1024 * 1024)
+
+// Whether this process may use memorystatus_control: root, or one with com.apple.private.memorystatus.
+static int js_may_control(void)
+{
+	static const char wanted[] = "<key>com.apple.private.memorystatus</key>";
+	const unsigned long length = sizeof(wanted) - 1;
+	int may = 0;
+
+	if (sys_geteuid() == 0)
+		return 1;
+
+	// (memory is only taken for the pages the blob fills)
+	char* blob = (char*)LINUX_SYSCALL(__NR_mmap, 0, ENTITLEMENTS_MAX, 3 /* read, write */,
+		0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+	if ((long)blob < 0 && (long)blob > -4096)
+		return 0;
+	if (sys_csops(0, CS_OPS_ENTITLEMENTS_BLOB, blob, ENTITLEMENTS_MAX) == 0)
+	{
+		const uint8_t* header = (const uint8_t*)blob + 4;
+		unsigned long size = (unsigned long)header[0] << 24 | header[1] << 16 | header[2] << 8 | header[3];
+		if (size > ENTITLEMENTS_MAX)
+			size = ENTITLEMENTS_MAX;
+		for (unsigned long at = 8; !may && at + length <= size; at++)
+		{
+			if (blob[at] != '<' || __builtin_memcmp(blob + at, wanted, length) != 0)
+				continue;
+			at += length;
+			while (at < size && (blob[at] == ' ' || blob[at] == '\t' || blob[at] == '\r' || blob[at] == '\n'))
+				at++;
+			may = at + 5 <= size && __builtin_memcmp(blob + at, "<true", 5) == 0;
+			break;
+		}
+	}
+	LINUX_SYSCALL(__NR_munmap, (long)blob, ENTITLEMENTS_MAX);
+	return may;
+}
+
+// MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES: no process has a memory limit here, which is -1 MB, not 0: WebKit gives a
+// page's WebAssembly no more memory than its process' limit, so with 0 every WebAssembly.Memory failed with "Out of
+// memory". A process that may not ask is told so (EPERM), as on a Mac, and WebKit then takes a limit of its own.
+static long js_memlimit_properties(int32_t pid, void* buffer, unsigned long size)
+{
+	// memorystatus_memlimit_properties2_t; the first version is its first 16 bytes
+	struct { int32_t active; uint32_t active_attr; int32_t inactive; uint32_t inactive_attr; uint32_t increase[2]; }
+		const none = { -1, 0, -1, 0, { 0, 0 } };
+
+	if (!js_may_control())
+		return -EPERM;
+	if (pid == 0 || buffer == 0 || (size != 16 && size != sizeof(none)))
+		return -EINVAL;
+	if (LINUX_SYSCALL(__NR_kill, pid, 0) == -3 /* ESRCH */)
+		return -ESRCH;
+	__builtin_memcpy(buffer, &none, size);
+	return 0;
+}
+
+// x86Sim: memorystatus_control (440). Every command not named here succeeds, and reports nothing (0 bytes), as before
 // (failing it made the user containermanagerd crash at startup); a band change is recorded.
 long sys_memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void* buffer, unsigned long size)
 {
+	if (command == 8 /* MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES */)
+		return js_memlimit_properties(pid, buffer, size);
 	if (command != 2)
 		x86sim_unsupported("memorystatus_control", command); // census: answered 0 / nothing
 	// Align 1: the simulator's kernel is macOS's, built without CONFIG_JETSAM: memorystatus_control
