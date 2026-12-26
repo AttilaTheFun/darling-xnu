@@ -74,6 +74,10 @@ void sigexc_altstack_will_change(void);
 struct linux_stack;
 void sigexc_altstack_app_view(struct linux_stack* stack);
 
+// Says that this thread is about to wait in a call that has this signal mask while it waits, or (NULL) that it no longer
+// does: the handler of a signal that ends the wait runs with that mask, not with the one from before the call.
+void sigexc_wait_with_mask(const linux_sigset_t* mask);
+
 void sigexc_thread_setup(void);
 void sigexc_thread_exit(void);
 

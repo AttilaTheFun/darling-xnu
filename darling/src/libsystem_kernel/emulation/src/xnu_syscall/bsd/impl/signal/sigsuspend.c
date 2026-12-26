@@ -6,6 +6,7 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/signal/duct_signals.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/linux_premigration/signal/sigexc.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 
 long sys_sigsuspend(sigset_t set)
@@ -21,7 +22,9 @@ long sys_sigsuspend_nocancel(sigset_t set)
 
 	sigset_bsd_to_linux(&set, &set_linux);
 
+	sigexc_wait_with_mask(&set_linux);
 	ret = LINUX_SYSCALL(__NR_rt_sigsuspend, &set_linux, 8);
+	sigexc_wait_with_mask(NULL);
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
