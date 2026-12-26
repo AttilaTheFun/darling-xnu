@@ -371,16 +371,20 @@ static mach_msg_return_t sq_server_receive(void* rcv_addr, mach_msg_option_t opt
 {
 	int code;
 
+	option &= ~MACH_SEND_MSG;
 	for (;;)
 	{
 		if (may_wait_locally)
-			code = dserver_rpc_mach_msg_sq_receive(rcv_addr, option & ~MACH_SEND_MSG, rcv_size, rcv_name, timeout);
+			code = dserver_rpc_mach_msg_sq_receive(rcv_addr, option, rcv_size, rcv_name, timeout);
 		else
-			code = dserver_rpc_mach_msg_overwrite(rcv_addr, option & ~MACH_SEND_MSG, 0, rcv_size, rcv_name,
+			code = dserver_rpc_mach_msg_overwrite(rcv_addr, option, 0, rcv_size, rcv_name,
 				timeout, MACH_PORT_NULL, NULL);
 
 		if (code == -DSERVER_RPC_RESTART)
+		{
+			option |= DSERVER_MACH_MSG_RESTARTED;
 			continue;
+		}
 		if (code == -LINUX_EINTR)
 		{
 			if (option & MACH_RCV_INTERRUPT)
@@ -939,12 +943,16 @@ bool mach_sq_msg(mach_msg_header_t* msg, mach_msg_option_t option, mach_msg_size
 		{
 			// the server finishes the send without waiting: it sends the message if there is room by now,
 			// and otherwise times out and gives the rights back to the sender
+			mach_msg_option_t send_option = (option & ~(MACH_RCV_MSG | MACH_RCV_INTERRUPT)) | MACH_SEND_TIMEOUT;
 			mach_msg_return_t mr;
 			int code;
 
 			do
-				code = dserver_rpc_mach_msg_overwrite(msg, (option & ~(MACH_RCV_MSG | MACH_RCV_INTERRUPT)) | MACH_SEND_TIMEOUT,
-					send_size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL, NULL);
+			{
+				code = dserver_rpc_mach_msg_overwrite(msg, send_option, send_size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL, NULL);
+				if (code == -DSERVER_RPC_RESTART)
+					send_option |= DSERVER_MACH_MSG_RESTARTED;
+			}
 			while (code == -DSERVER_RPC_RESTART || code == -LINUX_EINTR);
 			if (code < 0)
 			{

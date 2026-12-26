@@ -67,8 +67,10 @@ struct sigexc_thread_state
 	// the alternate stack taken away while an application handler runs on the interrupted stack
 	// (LINUX_SS_DISABLE in ss_flags when none is), and where that handler's stack started
 	struct linux_stack parked;
-	uintptr_t handler_sp;
+	uintptr_t handler_sp;	// while a call waits with a mask of its own (sigsuspend(), pselect()): that mask, and WAIT_MASK_SET
+	linux_sigset_t wait_mask;
 };
+#define WAIT_MASK_SET (1ull << 31) // (Linux's signal 32, which is no signal of Darwin's)
 #define SIGEXC_STATE_SIZE 64
 _Static_assert(sizeof(struct sigexc_thread_state) <= SIGEXC_STATE_SIZE, "state must fit its reserve");
 // the low bits of the slot hold the guard's signal number (1-31), the rest the state's address
@@ -140,8 +142,29 @@ static struct sigexc_thread_state* thread_state(void)
 	state->darling.ss_flags = 0;
 	state->parked.ss_flags = LINUX_SS_DISABLE;
 	state->handler_sp = 0;
+	state->wait_mask = 0;
 	record_state(state);
 	return state;
+}
+
+void sigexc_wait_with_mask(const linux_sigset_t* mask)
+{
+	struct sigexc_thread_state* state = mask != NULL ? thread_state() : recorded_state();
+	if (state == NULL || state == &sigexc_no_altstack)
+		return;
+	// (one store, as a handler of this thread's may read it at any time)
+	__atomic_store_n(&state->wait_mask, mask != NULL ? *mask | WAIT_MASK_SET : 0, __ATOMIC_RELAXED);
+}
+
+// The signals blocked in what a signal interrupted, which stay blocked while its handler runs. The context has the mask
+// that is restored afterwards; of a call that waits with a mask of its own, that is the one from before the call.
+static linux_sigset_t blocked_when_interrupted(const struct linux_ucontext* ctxt)
+{
+	const linux_sigset_t bsd_signals = 0x7fffffff;
+	struct sigexc_thread_state* state = recorded_state();
+	if (state != NULL && state != &sigexc_no_altstack && (state->wait_mask & WAIT_MASK_SET))
+		return state->wait_mask & bsd_signals;
+	return ctxt != NULL ? ctxt->uc_sigmask & bsd_signals : 0;
 }
 
 void sigexc_altstack_will_change(void)
@@ -332,6 +355,8 @@ void sigexc_run_app_handler(int linux_signum, struct linux_siginfo* info, struct
 	// mask; faults then cannot be caught there).
 	_pthread_setspecific_direct(__PTK_DARLING_SIGNAL_HANDLERS_RUN,
 			(void*)((uintptr_t)_pthread_getspecific_direct(__PTK_DARLING_SIGNAL_HANDLERS_RUN) + 1));
+
+	sigexc_wait_with_mask(NULL); // (what a signal interrupts from here on is the handler)
 
 	uintptr_t stack = ctxt ? app_handler_stack(linux_signum, ctxt) : 0;
 	const linux_sigset_t all = ~0ull;
@@ -1216,6 +1241,10 @@ static void sigexc_handler_inner(int linux_signum, struct linux_siginfo* info, s
 			// (sig_flags holds the Darwin flags given to sigaction())
 			if (!(sig_flags[linux_signum] & BSD_SA_NODEFER))
 				set |= (1ull << (linux_signum-1));
+
+			// What was blocked stays blocked: a handler that this signal interrupted must not be started again
+			// inside itself, nor a signal come through that the application holds off
+			set |= blocked_when_interrupted(ctxt);
 
 			// The guard covers only Darling's own handler code. The
 			// application's handler may fault on purpose (and handle that

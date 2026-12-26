@@ -10,6 +10,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/linux_premigration/misc/ioctl.h>
+#include <darling/emulation/linux_premigration/signal/sigexc.h>
 #include <darling/emulation/conversion/ioctl/termios.h>
 
 #define DARLING_SELECT_FD_SETSIZE 1024
@@ -109,8 +110,10 @@ static long pselect_pty_wait(int nfds, uint32_t* rfds, uint32_t* wfds,
 			exceptions[nfds / 32] &= valid;
 		}
 		fd_set_bit(ep, reads);
+		if (mask) sigexc_wait_with_mask(&lmask);
 		result = LINUX_SYSCALL_C(cancelable, __NR_pselect6, limit, reads, wfds ? writes : NULL,
 				exceptions, wait, mask ? mask_data : NULL);
+		if (mask) sigexc_wait_with_mask(NULL);
 		if (result < 0) goto cleanup;
 		if (fd_is_set(ep, reads)) {
 			reads[ep / 32] &= ~(1u << (ep % 32));
@@ -190,9 +193,13 @@ long sys_pselect_common(int nfds, void* rfds, void* wfds, void* efds, const stru
 		data[1] = sizeof(lmask);
 	}
 
+	if (mask != NULL)
+		sigexc_wait_with_mask(&lmask);
 	ret = LINUX_SYSCALL_C(cancelable, __NR_pselect6, nfds, rfds, wfds, efds,
 			(timeout != NULL) ? &lts : NULL,
 			(mask != NULL) ? data : NULL);
+	if (mask != NULL)
+		sigexc_wait_with_mask(NULL);
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);

@@ -79,6 +79,7 @@ mach_msg_return_t mach_msg_overwrite_trap_impl(
 				mach_msg_size_t rcv_limit)
 {
 	int code;
+	mach_msg_option_t restarted = 0;
 	mach_msg_return_t result;
 
 	// simple messages to this task's own ports in shared-queue mode
@@ -86,13 +87,15 @@ mach_msg_return_t mach_msg_overwrite_trap_impl(
 		return result;
 
 retry:
-	code = dserver_rpc_mach_msg_overwrite(msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg);
+	code = dserver_rpc_mach_msg_overwrite(msg, option | restarted, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg);
 
 	if (code < 0) {
 		if (code == -DSERVER_RPC_RESTART) {
 			// the server could not perform the call because a signal arrived while it needed this thread
-			// (e.g. to map memory for a kernel object). nothing was sent and the message is back in our buffer;
-			// the signal has been handled by now, so send it again. the caller never sees this, whatever its options.
+			// (e.g. to map memory for a kernel object, or the memory in a message). the signal has been handled by now,
+			// so make the call again, and say that it is the same one: the server may hold its message.
+			// the caller never sees this, whatever its options.
+			restarted = DSERVER_MACH_MSG_RESTARTED;
 			goto retry;
 		}
 		if (code == -LINUX_EINTR) {

@@ -130,6 +130,7 @@ retry:
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_mmap,
+						.header.s2c_id = callhdr->s2c_id,
 						.address = 0,
 						.errno_result = 0,
 					};
@@ -183,6 +184,7 @@ retry:
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_munmap,
+						.header.s2c_id = callhdr->s2c_id,
 						.return_value = 0,
 						.errno_result = 0,
 					};
@@ -215,6 +217,7 @@ retry:
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_mprotect,
+						.header.s2c_id = callhdr->s2c_id,
 						.return_value = 0,
 						.errno_result = 0,
 					};
@@ -247,6 +250,7 @@ retry:
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_msync,
+						.header.s2c_id = callhdr->s2c_id,
 						.return_value = 0,
 						.errno_result = 0,
 					};
