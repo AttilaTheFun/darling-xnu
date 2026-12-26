@@ -36,6 +36,19 @@ bool sigexc_handles_signal(int linux_signum);
 // SIG_IGN) they do not matter, as no application code runs and no syscall is interrupted.
 void sigexc_set_disposition(int linux_signum, bool has_handler, int bsd_flags);
 
+// An exec resets a signal that has a handler to its default, in Linux as in XNU, and leaves an ignored one ignored.
+// Here an ignored signal has a Linux handler too (sigexc_handler, which drops it), so just before the exec it gets
+// Linux's own SIG_IGN, which darling_sigexc_self() finds in the new program. bsd_defaults are the signals that go
+// back to their default (posix_spawn's POSIX_SPAWN_SETSIGDEF), as Darwin's mask. If the exec fails,
+// sigexc_exec_failed() puts back what was there.
+struct sigexc_exec_state
+{
+	unsigned int changed;
+	struct linux_sigaction previous[32];
+};
+void sigexc_exec_begin(unsigned int bsd_defaults, struct sigexc_exec_state* state);
+void sigexc_exec_failed(const struct sigexc_exec_state* state);
+
 // Registers an eventfd that counts each delivery of the signal (for kqueue
 // signal filters); returns 0 or a negative BSD errno.
 int sigexc_kqueue_watch(int linux_signum, int fd);

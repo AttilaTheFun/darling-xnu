@@ -157,6 +157,11 @@ static int android_ld_library_path(char* out, size_t size, const char* mldr_path
 
 long sys_execve(const char* fname, const char** argvp, const char** envp)
 {
+	return execve_with_signal_defaults(fname, argvp, envp, 0);
+}
+
+long execve_with_signal_defaults(const char* fname, const char** argvp, const char** envp, unsigned int bsd_defaults)
+{
 	int ret;
 	static const char* empty_envp[] = { NULL };
 
@@ -437,9 +442,14 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	// let xtrace inject itself into the execve, if necessary
 	_xtrace_execve_inject(&envp);
 
+	struct sigexc_exec_state signals;
+	sigexc_exec_begin(bsd_defaults, &signals);
+
 	ret = LINUX_SYSCALL(__NR_execve, path_to_exec, argvp, envp);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
+
+	sigexc_exec_failed(&signals);
 
 	// (a set-user-ID program's IDs go back)
 	if (setid) {
