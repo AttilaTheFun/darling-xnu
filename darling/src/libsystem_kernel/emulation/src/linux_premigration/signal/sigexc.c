@@ -67,7 +67,10 @@ struct sigexc_thread_state
 	// the alternate stack taken away while an application handler runs on the interrupted stack
 	// (LINUX_SS_DISABLE in ss_flags when none is), and where that handler's stack started
 	struct linux_stack parked;
-	uintptr_t handler_sp;	// while a call waits with a mask of its own (sigsuspend(), pselect()): that mask, and WAIT_MASK_SET
+	uintptr_t handler_sp;
+	// while a call waits with a mask of its own (sigsuspend(), pselect()): that mask, and WAIT_MASK_SET.
+	// Known limit: it is set just before the system call, so the handler of a signal that comes in between
+	// runs with that mask rather than the thread's
 	linux_sigset_t wait_mask;
 };
 #define WAIT_MASK_SET (1ull << 31) // (Linux's signal 32, which is no signal of Darwin's)
