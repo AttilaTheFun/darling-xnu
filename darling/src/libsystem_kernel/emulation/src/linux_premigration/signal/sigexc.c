@@ -655,6 +655,50 @@ void sigexc_set_disposition(int linux_signum, bool has_handler, int bsd_flags)
 		install_sigexc_handler(linux_signum, bsd_flags & BSD_SA_RESTART, fault || (bsd_flags & BSD_SA_ONSTACK));
 }
 
+// The signals whose Linux disposition an exec may change: not those a fault raises, or the emulation itself uses,
+// whose handlers must be there until the very end. (An ignored one of these is not handed on.)
+static bool sigexc_exec_hands_on(int linux_signum)
+{
+	return linux_signum != LINUX_SIGKILL && linux_signum != LINUX_SIGSTOP
+		&& linux_signum != LINUX_SIGSEGV && linux_signum != LINUX_SIGBUS
+		&& linux_signum != LINUX_SIGILL && linux_signum != LINUX_SIGFPE
+		&& linux_signum != LINUX_SIGTRAP && linux_signum != LINUX_SIGSYS;
+}
+
+void sigexc_exec_begin(unsigned int bsd_defaults, struct sigexc_exec_state* state)
+{
+	state->changed = 0;
+
+	for (int i = 1; i <= 31; i++)
+	{
+		if (!sigexc_exec_hands_on(i) || sig_handlers[i] != XNU_SIG_IGN)
+			continue;
+
+		int bsd_signum = signum_linux_to_bsd(i);
+		bool to_default = bsd_signum > 0 && (bsd_defaults & (1u << (bsd_signum - 1)));
+
+		// a signal sigexc_handler has is reset by Linux's exec: nothing to do for the default
+		if (to_default && sigexc_handles_signal(i))
+			continue;
+
+		struct linux_sigaction sa = {0};
+		sa.sa_sigaction = (linux_sig_handler*) (to_default ? XNU_SIG_DFL : XNU_SIG_IGN);
+		sa.sa_flags = LINUX_SA_RESTORER;
+		sa.sa_restorer = sig_restorer;
+		if (LINUX_SYSCALL(__NR_rt_sigaction, i, &sa, &state->previous[i], sizeof(sa.sa_mask)) == 0)
+			state->changed |= 1u << i;
+	}
+}
+
+void sigexc_exec_failed(const struct sigexc_exec_state* state)
+{
+	for (int i = 1; i <= 31; i++)
+	{
+		if (state->changed & (1u << i))
+			LINUX_SYSCALL(__NR_rt_sigaction, i, &state->previous[i], NULL, sizeof(state->previous[i].sa_mask));
+	}
+}
+
 void darling_sigexc_self(void)
 {
 	am_i_ptraced = true;
@@ -663,8 +707,29 @@ void darling_sigexc_self(void)
 	// Make sigexc_handler the handler for all signals in the process
 	for (int i = 1; i <= 31; i++)
 	{
-		if (i == LINUX_SIGSTOP || i == LINUX_SIGKILL || i == LINUX_SIGCHLD)
+		if (i == LINUX_SIGSTOP || i == LINUX_SIGKILL)
 			continue;
+
+		// what the program before this one ignored (or its parent, for one just started) is still ignored
+		// (sigexc_exec_begin())
+		struct linux_sigaction inherited = {0};
+		LINUX_SYSCALL(__NR_rt_sigaction, i, NULL, &inherited, sizeof(inherited.sa_mask));
+		bool ignored = inherited.sa_sigaction == (linux_sig_handler*) XNU_SIG_IGN;
+		if (ignored)
+			sig_handlers[i] = XNU_SIG_IGN;
+
+		if (i == LINUX_SIGCHLD)
+			continue;
+
+		// (these stay ignored in Linux too, as sigaction() has it)
+		if (ignored && (i == LINUX_SIGTTOU || i == LINUX_SIGTTIN))
+			continue;
+
+#ifdef VARIANT_DYLD
+		// dyld's own copy of this code runs first: the library's still has to find it ignored
+		if (ignored)
+			continue;
+#endif
 
 		install_sigexc_handler(i, true, true);
 	}

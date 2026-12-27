@@ -642,7 +642,10 @@ no_fork:
 			spawn_set_exc_ports(port_actions, NULL); // (juicebox: exception ports)
 		}
 
-		ret = sys_execve((char*) path, argvp, envp);
+		unsigned int signal_defaults = 0;
+		if (desc && desc->attrp && (desc->attrp->psa_flags & POSIX_SPAWN_SETSIGDEF))
+			signal_defaults = desc->attrp->psa_sigdefault;
+		ret = execve_with_signal_defaults((char*) path, argvp, envp, signal_defaults);
 fail:
 		if (desc && desc->attrp && desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC)
 		{
