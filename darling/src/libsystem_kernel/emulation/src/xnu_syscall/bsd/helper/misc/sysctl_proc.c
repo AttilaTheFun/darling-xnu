@@ -11,6 +11,8 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getegid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpgid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getsid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 extern int strncmp(const char* s1, const char* s2, __SIZE_TYPE__ n); // x86Sim
 #include <darling/emulation/common/simple.h>
@@ -98,6 +100,7 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
 	char dents[1024];
 	long basep = 0;
 	int nproc = 0;
+	bool own_proc = true;
 	struct kinfo_proc_chain *first = NULL, *last = NULL;
 
 	if (buflen == NULL)
@@ -155,6 +158,7 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
 		fd = sys_open_nocancel("/Volumes/SystemRoot/proc", BSD_O_RDONLY | BSD_O_DIRECTORY, 0);
 		if (fd >= 0)
 		{
+			own_proc = false;
 			basep = 0;
 			ret = sys_getdirentries(fd, (char*) dents, sizeof(dents), &basep);
 		}
@@ -183,6 +187,19 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
 
 			int pid = __simple_atoi(dent->d_name, NULL);
 			bool is_64_bit;
+			// A process of another group or session is left out before anything else is asked about it: load_proc
+			// makes a call to darlingserver for each process there is, 46 ms for 435 of them, and Bazel lists the
+			// group of every command it has run, twice. (Linux knows a zombie's group until it is reaped. The
+			// host's /proc, on Android, has other numbers than these calls take: load_proc looks there.)
+			if (own_proc && (what == KERN_PROC_PGRP || what == KERN_PROC_SESSION))
+			{
+				long is_in = what == KERN_PROC_PGRP ? sys_getpgid(pid) : sys_getsid(pid);
+				if (is_in == -ESRCH || (is_in >= 0 && is_in != flag))
+				{
+					pos += dent->d_reclen;
+					continue;
+				}
+			}
 			// (load_proc asks the same itself: here only when the processes are merely counted)
 			if (what == KERN_PROC_ALL && *buflen == 0 && __darling_own_task_is_64_bit(pid, &is_64_bit) < 0 && !proc_is_zombie(dent->d_name))
 			{
