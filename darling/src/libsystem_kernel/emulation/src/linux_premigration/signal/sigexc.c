@@ -1657,7 +1657,7 @@ void mcontext_to_thread_state(const struct linux_gregset* regs, arm_thread_state
 	s->__sp = regs->sp;
 	s->__pc = regs->pc;
 	s->__cpsr = (uint32_t)regs->pstate;
-	s->__pad = 0;
+	s->__pad = 1; // __DARWIN_ARM_THREAD_STATE64_FLAGS_NO_PTRAUTH, as XNU says for an arm64 program's thread
 }
 
 void thread_state_to_mcontext(const arm_thread_state64_t* s, struct linux_gregset* regs)
