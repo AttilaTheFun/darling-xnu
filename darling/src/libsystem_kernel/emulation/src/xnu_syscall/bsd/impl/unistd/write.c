@@ -10,6 +10,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/route.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
 
 #include <sys/uio.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
@@ -43,6 +44,9 @@ static long sys_write_common(int fd, const void* mem, int len, bool cancelable)
 
 	if (ROUTE_SOCKET_ACTIVE() && route_socket_write(fd, mem, len, 0, &route_ret))
 		return route_ret;
+
+	if (CONNECT_LIMIT_ACTIVE())
+		sockextra_connect_over(fd); // sockextra.h
 
 	// a socket with SO_NOSIGPIPE (nosigpipe.h)
 	if (NOSIGPIPE_ACTIVE()) {

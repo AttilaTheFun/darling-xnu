@@ -8,6 +8,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockutil.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/tcpinfo.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/getsockname.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/getpeername.h>
@@ -312,11 +313,109 @@ long sockextra_get_flag(int fd, int level, int optname, void* optval, int* optle
 	return 0;
 }
 
+// TCP_CONNECTIONTIMEOUT per descriptor, and whether Linux's TCP_USER_TIMEOUT is on for it now
+#define L_SOL_TCP 6
+#define L_TCP_USER_TIMEOUT 18 // milliseconds; 0: none
+static unsigned int connect_seconds[IDLE_FDS];
+static unsigned char connect_limited[IDLE_FDS / 8];
+volatile int connect_limits;
+
+static void mark_limited(int fd, int on)
+{
+	unsigned char bit = (unsigned char) (1 << (fd % 8));
+	if (on) {
+		if (!(__atomic_fetch_or(&connect_limited[fd / 8], bit, __ATOMIC_SEQ_CST) & bit))
+			__atomic_fetch_add(&connect_limits, 1, __ATOMIC_SEQ_CST);
+	} else if (__atomic_fetch_and(&connect_limited[fd / 8], (unsigned char) ~bit, __ATOMIC_SEQ_CST) & bit) {
+		__atomic_fetch_sub(&connect_limits, 1, __ATOMIC_SEQ_CST);
+	}
+}
+
+static long user_timeout(int fd, unsigned int seconds)
+{
+	int ms = seconds > INT32_MAX / 1000 ? INT32_MAX : (int) seconds * 1000;
+#ifdef __NR_socketcall
+	return LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SETSOCKOPT, ((long[6]) { fd, L_SOL_TCP, L_TCP_USER_TIMEOUT, &ms, sizeof(ms), 0 }));
+#else
+	return LINUX_SYSCALL(__NR_setsockopt, fd, L_SOL_TCP, L_TCP_USER_TIMEOUT, &ms, sizeof(ms));
+#endif
+}
+
+static int connecting(int fd)
+{
+	struct linux_tcp_info info;
+	return linux_tcp_info(fd, &info) == 0 && info.state == LINUX_TCP_SYN_SENT;
+}
+
+// Fails like any TCP option on something that isn't a TCP socket
+static long tcp_sock(int fd)
+{
+	int ms;
+	unsigned int len = sizeof(ms);
+	long r = l_getsockopt(fd, L_SOL_TCP, L_TCP_USER_TIMEOUT, &ms, &len);
+	return r < 0 ? errno_linux_to_bsd(r) : 0;
+}
+
+long sockextra_set_connect_limit(int fd, const void* optval, int optlen)
+{
+	long r = tcp_sock(fd);
+	if (r < 0)
+		return r;
+	if (optval == NULL || optlen < (int) sizeof(int))
+		return -EINVAL;
+	int seconds = *(const int*) optval;
+	if (seconds < 0 || (unsigned int) seconds > UINT32_MAX / 1000)
+		return -EINVAL;
+	if (fd >= IDLE_FDS)
+		return 0;
+	connect_seconds[fd] = (unsigned int) seconds;
+	// XNU restarts a running connect's timer with the new limit
+	if (connecting(fd)) {
+		if (user_timeout(fd, (unsigned int) seconds) >= 0)
+			mark_limited(fd, seconds != 0);
+	}
+	return 0;
+}
+
+long sockextra_get_connect_limit(int fd, int* seconds)
+{
+	long r = tcp_sock(fd);
+	if (r < 0)
+		return r;
+	*seconds = fd < IDLE_FDS ? (int) connect_seconds[fd] : 0;
+	return 0;
+}
+
+void sockextra_connect_starts(int fd)
+{
+	if (fd < 0 || fd >= IDLE_FDS || connect_seconds[fd] == 0)
+		return;
+	if (user_timeout(fd, connect_seconds[fd]) >= 0)
+		mark_limited(fd, 1);
+}
+
+void sockextra_connect_returned(int fd, long ret)
+{
+	// a connect that was interrupted goes on by itself, as one nobody waits for does
+	if (ret != -EINPROGRESS && ret != -EALREADY && ret != -EINTR)
+		sockextra_connect_over(fd);
+}
+
+void sockextra_connect_over(int fd)
+{
+	if (!BIT(connect_limited, fd) || connecting(fd))
+		return;
+	user_timeout(fd, 0);
+	mark_limited(fd, 0);
+}
+
 void sockextra_closed(int fd)
 {
 	setbit_(anyif_flags, fd, 0); setbit_(recvif_flags, fd, 0); setbit_(recvdst_flags, fd, 0); setbit_(pktinfo_user, fd, 0);
 	if (fd >= 0 && fd < IDLE_FDS) {
 		idle_flags[fd / 8] &= (unsigned char) ~(1 << (fd % 8));
+		connect_seconds[fd] = 0;
+		mark_limited(fd, 0);
 		tc_class[fd] = 0;
 		tc_recv[fd / 8] &= (unsigned char) ~(1 << (fd % 8));
 		tc_svc_set[fd / 8] &= (unsigned char) ~(1 << (fd % 8));
