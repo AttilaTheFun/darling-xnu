@@ -9,6 +9,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
 #include <darling/emulation/other/mach/foreign_hook.h>
 
 extern void *memcpy(void *dest, const void *src, __SIZE_TYPE__ n);
@@ -82,8 +83,13 @@ static long sys_connect_common(int fd, const void* name, int socklen, bool cance
 	if (ret < 0)
 		return ret;
 
-	if (((const struct sockaddr*) name)->sa_family != AF_UNSPEC && stream_already_connected(fd))
+	if (((const struct sockaddr*) name)->sa_family != AF_UNSPEC && stream_already_connected(fd)) {
+		if (CONNECT_LIMIT_ACTIVE())
+			sockextra_connect_over(fd);
 		return -EISCONN;
+	}
+
+	sockextra_connect_starts(fd); // TCP_CONNECTIONTIMEOUT
 
 #ifdef __NR_socketcall
 	ret = LINUX_SYSCALL_C(cancelable, __NR_socketcall, LINUX_SYS_CONNECT, ((long[6]) { fd, fixed, socklen }));
@@ -93,6 +99,9 @@ static long sys_connect_common(int fd, const void* name, int socklen, bool cance
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
+
+	if (CONNECT_LIMIT_ACTIVE())
+		sockextra_connect_returned(fd, ret);
 
 	// connected, or failed; a connect still in progress changes nothing yet
 	if (ret != -EINPROGRESS && ret != -EALREADY)

@@ -155,6 +155,14 @@ long sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen)
 		return int_option(1, optval, optlen); // XNU: !(so_flags & SOF_NODEFUNCT)
 	if ((level == 0 && optname == BSD_IP_OUT_IF) || (level == 41 && optname == BSD_IPV6_OUT_IF))
 		return int_option(sockextra_out_ifindex(fd), optval, optlen);
+	if (level == XNU_IPPROTO_TCP && optname == BSD_TCP_CONNECTIONTIMEOUT) {
+		int seconds;
+		ret = sockextra_get_connect_limit(fd, &seconds);
+		return ret < 0 ? ret : int_option(seconds, optval, optlen);
+	}
+	// the program asks how a connect it didn't wait for went (sockextra.h)
+	if (level == BSD_SOL_SOCKET && optname == BSD_SO_ERROR && CONNECT_LIMIT_ACTIVE())
+		sockextra_connect_over(fd);
 	if (level == XNU_IPPROTO_TCP && optname == BSD_TCP_NOTSENT_LOWAT) {
 #ifdef __NR_socketcall
 		ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKOPT,

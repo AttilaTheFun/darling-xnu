@@ -9,6 +9,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/route.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
 
 static long sys_writev_common(int fd, struct iovec* iovp, unsigned int len, bool cancelable);
 
@@ -30,6 +31,9 @@ static long sys_writev_common(int fd, struct iovec* iovp, unsigned int len, bool
 
 	if (ROUTE_SOCKET_ACTIVE() && route_socket_writev(fd, iovp, len, 0, EINVAL, &route_ret))
 		return route_ret;
+
+	if (CONNECT_LIMIT_ACTIVE())
+		sockextra_connect_over(fd); // sockextra.h
 
 	// a socket with SO_NOSIGPIPE (nosigpipe.h); an iovec count writev() refuses is left to it
 	if (NOSIGPIPE_ACTIVE() && len <= 1024 /* UIO_MAXIOV */) {

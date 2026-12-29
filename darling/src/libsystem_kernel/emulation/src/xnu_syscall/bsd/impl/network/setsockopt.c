@@ -143,6 +143,8 @@ long sys_setsockopt(int fd, int level, int optname, const void* optval, int optl
 		return (optval == NULL || optlen < (int) sizeof(int)) ? -EINVAL : 0;
 	if ((level == 0 && optname == BSD_IP_OUT_IF) || (level == 41 && optname == BSD_IPV6_OUT_IF))
 		return -EINVAL; // not settable (ip_ctloutput)
+	if (level == XNU_IPPROTO_TCP && optname == BSD_TCP_CONNECTIONTIMEOUT)
+		return sockextra_set_connect_limit(fd, optval, optlen);
 	if (level == XNU_IPPROTO_TCP && optname == BSD_TCP_NOTSENT_LOWAT) {
 #ifdef __NR_socketcall
 		ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SETSOCKOPT,

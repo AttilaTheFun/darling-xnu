@@ -45,6 +45,22 @@ int sockextra_recvif(int fd);          // IP_RECVIF on
 int sockextra_recvdst(int fd);         // IP_RECVDSTADDR on
 int sockextra_pktinfo_user(int fd);    // IP_PKTINFO asked for by the program
 long sockextra_get_tc(int fd, int optname, void* optval, int* optlen);
+// TCP_CONNECTIONTIMEOUT (netinet/tcp.h, int): the seconds a connect may take before it fails with ETIMEDOUT (0: the
+// system's own limit). XNU uses it only until the connection stands (tcp_usrreq.c: t_keepinit). Linux's
+// TCP_USER_TIMEOUT ends a connect the same way, but afterwards also ends a connection whose data isn't acknowledged in
+// time: it is on only while the socket connects. A connect the program doesn't wait for is over, for this, when the
+// program asks for the outcome (SO_ERROR) or sends for the first time. ENOTSUP made `nc -G` fail. (Limits past Linux's
+// own, about 130 seconds, end at that. Descriptors numbered 8192 and up have no limit.)
+#define BSD_TCP_CONNECTIONTIMEOUT 0x20
+long sockextra_set_connect_limit(int fd, const void* optval, int optlen);
+long sockextra_get_connect_limit(int fd, int* seconds); // 0 or a negative BSD errno
+// around a connect on fd: before it, and after it returned ret (a negative BSD errno or 0)
+void sockextra_connect_starts(int fd);
+void sockextra_connect_returned(int fd, long ret);
+// non-zero while a descriptor has Linux's timeout on: the send paths check it before they ask about theirs
+extern volatile int connect_limits;
+#define CONNECT_LIMIT_ACTIVE() (connect_limits != 0)
+void sockextra_connect_over(int fd); // takes it off if fd no longer connects
 // forget a closed descriptor's state
 void sockextra_closed(int fd);
 // SIOCGIFFUNCTIONALTYPE (XNU's ifnet_functional_type()): ifr is a struct ifreq; returns 0 or a negative BSD errno

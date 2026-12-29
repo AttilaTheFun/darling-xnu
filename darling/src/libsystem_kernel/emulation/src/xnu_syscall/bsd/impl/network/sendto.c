@@ -43,6 +43,9 @@ static long sys_sendto_common(int fd, const void* buffer, unsigned long length,
 	if (ROUTE_SOCKET_ACTIVE() && route_socket_write(fd, buffer, length, sockaddr != NULL, &route_ret))
 		return route_ret;
 
+	if (CONNECT_LIMIT_ACTIVE())
+		sockextra_connect_over(fd); // sockextra.h
+
 	if (socklen > 512)
 		return -EINVAL;
 

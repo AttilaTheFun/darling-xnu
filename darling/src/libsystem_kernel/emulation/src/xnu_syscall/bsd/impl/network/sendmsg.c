@@ -43,6 +43,9 @@ static long sys_sendmsg_common(int socket, const struct bsd_msghdr* msg, int fla
 			&route_ret))
 		return route_ret;
 
+	if (CONNECT_LIMIT_ACTIVE())
+		sockextra_connect_over(socket); // sockextra.h
+
 	if (msg->msg_name != NULL && msg->msg_namelen > 0)
 	{
 		struct sockaddr_fixup* saddr = __builtin_alloca(msg->msg_namelen);
