@@ -467,10 +467,26 @@ static bool proc_is_zombie(const char* name)
 	return end != NULL && end[1] == ' ' && end[2] == 'Z';
 }
 
+// The process that started this one, or 0.
+static int proc_parent(int pid)
+{
+	char path[56], stat[1024];
+	char* rest = stat;
+
+	__simple_sprintf(path, "/proc/%d/stat", pid);
+	if (!read_string(path, stat, sizeof(stat)))
+		return 0;
+	skip_stat_elems(&rest, 3); // its number, name and state
+	const char* parent = next_stat_elem(&rest);
+	return parent != NULL ? __simple_atoi(parent, NULL) : 0;
+}
+
 void darling_proc_owner(int pid, int* uid, int* gid, int* ruid, int* rgid)
 {
-	int32_t u = 0, g = 0, ru = -1, rg = -1;
-	if (dserver_rpc_process_owner(pid, &u, &g, &ru, &rg) != 0)
+	int32_t u = -1, g = -1, ru = -1, rg = -1;
+	// (a new process that hasn't made a call yet is still its parent's copy, and has its parent's ids)
+	if (dserver_rpc_process_owner(pid, &u, &g, &ru, &rg) != 0
+		&& ((pid = proc_parent(pid)) <= 0 || dserver_rpc_process_owner(pid, &u, &g, &ru, &rg) != 0))
 	{
 		u = g = 0;
 		ru = rg = -1;
