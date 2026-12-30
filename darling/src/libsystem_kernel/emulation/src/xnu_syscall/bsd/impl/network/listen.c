@@ -4,6 +4,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/peercred.h>
 
 void __attribute__((weak)) __attribute__((visibility("default"))) __darling_kqueue_register_listen(int fd)
 {
@@ -15,6 +16,11 @@ void __attribute__((weak)) __attribute__((visibility("default"))) __darling_kque
 long sys_listen(int fd, int backlog)
 {
 	int ret;
+	const int is_unix = peercred_is_unix(fd) == 1;
+	struct peercred_noted noted;
+
+	if (is_unix)
+		peercred_note(&noted, 1);
 
 #ifdef __NR_socketcall
 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_LISTEN,
@@ -22,6 +28,9 @@ long sys_listen(int fd, int backlog)
 #else
 	ret = LINUX_SYSCALL(__NR_listen, fd, backlog);
 #endif
+
+	if (is_unix)
+		peercred_noted(&noted);
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
