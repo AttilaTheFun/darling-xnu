@@ -85,6 +85,25 @@ long __setgroups(unsigned int size, const unsigned int* gidset) {
 	return 0;
 };
 
+// XNU's kauth_cred_change_egid(): the effective group is the first of a credential's groups. Where the new one was among the
+// others, the old one takes its place there.
+void __groups_follow(unsigned int old_gid, unsigned int gid) {
+	gid_t now[NGROUPS_MAX];
+	long count = __getgroups(NGROUPS_MAX, now);
+
+	if (count < 1) {
+		return;
+	}
+	for (long i = 1; i < count; ++i) {
+		if (now[i] == gid) {
+			now[i] = old_gid;
+			break;
+		}
+	}
+	now[0] = gid;
+	__setgroups(count, now);
+};
+
 long sys_getgroups(unsigned int size, int* gidset)
 {
 	// NOTE(facekapow): is this actually used anywhere?

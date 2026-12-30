@@ -10,6 +10,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/peercred.h>
 #include <darling/emulation/other/mach/foreign_hook.h>
 
 extern void *memcpy(void *dest, const void *src, __SIZE_TYPE__ n);
@@ -91,11 +92,19 @@ static long sys_connect_common(int fd, const void* name, int socklen, bool cance
 
 	sockextra_connect_starts(fd); // TCP_CONNECTIONTIMEOUT
 
+	const int is_unix = ((const struct sockaddr*) name)->sa_family == AF_UNIX;
+	struct peercred_noted noted;
+	if (is_unix)
+		peercred_note(&noted, 0);
+
 #ifdef __NR_socketcall
 	ret = LINUX_SYSCALL_C(cancelable, __NR_socketcall, LINUX_SYS_CONNECT, ((long[6]) { fd, fixed, socklen }));
 #else
 	ret = LINUX_SYSCALL_C(cancelable, __NR_connect, fd, fixed, socklen);
 #endif
+
+	if (is_unix)
+		peercred_noted(&noted);
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);

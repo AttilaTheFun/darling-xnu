@@ -2,22 +2,10 @@
 
 #include <stddef.h>
 #include <sys/errno.h>
-#include <sys/ucred.h>
 #include <sys/un.h>
-
-extern void* memset(void*, int, __SIZE_TYPE__);
 
 int sockopt_bsd_to_linux(int* level, int* optname, void** optval, void* optbuf)
 {
-	/* TCP_NODELAY and LOCAL_PEERCRED both have values of 1 */
-	if (*optname == LOCAL_PEERCRED && *level == XNU_IPPROTO_IP)
-	{
-		struct xucred* c = (struct xucred*) optbuf;
-		// Simulate euid 0
-		memset(c, 0, sizeof(*c));
-		*optname = 0;
-		return 0;
-	}
 	if (*level == BSD_SOL_SOCKET)
 	{
 		*level = LINUX_SOL_SOCKET;

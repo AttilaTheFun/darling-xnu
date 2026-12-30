@@ -7,6 +7,7 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/settid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgroups.h>
 
 #include <darlingserver/rpc.h>
 
@@ -119,8 +120,9 @@ long __setrealids(int32_t uid, int32_t gid) {
 
 // the server decides, as XNU does (its ids-rule.h), and answers with the IDs as they are now, refused or not
 long __change_ids(enum dserver_change_ids_how how, int32_t first, int32_t second) {
-	int32_t uid = -1, gid = -1, real_uid = -1, real_gid = -1;
+	int32_t uid = -1, gid = -1, real_uid = -1, real_gid = -1, old_gid = -1;
 
+	__getuidgid(NULL, &old_gid);
 	libsimple_rwlock_lock_write(&uidgid_rwlock);
 	int ret = dserver_rpc_change_ids(how, first, second, &uid, &gid, &real_uid, &real_gid);
 	if (ret == 0) {
@@ -133,6 +135,8 @@ long __change_ids(enum dserver_change_ids_how how, int32_t first, int32_t second
 	}
 	libsimple_rwlock_unlock_write(&uidgid_rwlock);
 
+	if (ret == 0 && gid != old_gid)
+		__groups_follow(old_gid, gid);
 	return ret;
 };
 

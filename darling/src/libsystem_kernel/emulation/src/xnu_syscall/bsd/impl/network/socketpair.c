@@ -10,12 +10,14 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/peercred.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 
 long sys_socketpair(int domain, int type, int protocol, int sv[2])
 {
 	int ret;
 	int linux_domain;
+	struct peercred_noted noted;
 
 	switch (domain)
 	{
@@ -31,12 +33,18 @@ long sys_socketpair(int domain, int type, int protocol, int sv[2])
 			return -EINVAL;
 	}
 
+	if (domain == PF_LOCAL)
+		peercred_note(&noted, 0);
+
 #ifdef __NR_socketcall
 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SOCKETPAIR,
 			((long[6]) { linux_domain, type, protocol, sv }));
 #else
 	ret = LINUX_SYSCALL(__NR_socketpair, linux_domain, type, protocol, sv);
 #endif
+
+	if (domain == PF_LOCAL)
+		peercred_noted(&noted);
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
