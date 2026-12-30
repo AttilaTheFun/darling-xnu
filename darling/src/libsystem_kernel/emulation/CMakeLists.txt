@@ -363,6 +363,8 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/unistd/setgid.c
 	src/xnu_syscall/bsd/impl/unistd/setgroups.c
 	src/xnu_syscall/bsd/impl/unistd/setpgid.c
+	src/xnu_syscall/bsd/impl/unistd/setregid.c
+	src/xnu_syscall/bsd/impl/unistd/setreuid.c
 	src/xnu_syscall/bsd/impl/unistd/setsid.c
 	src/xnu_syscall/bsd/impl/unistd/settid.c
 	src/xnu_syscall/bsd/impl/unistd/setuid.c

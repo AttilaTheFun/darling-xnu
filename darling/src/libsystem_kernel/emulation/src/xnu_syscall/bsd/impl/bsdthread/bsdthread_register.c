@@ -13,6 +13,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.h>
 #include <darling/emulation/common/simple.h>
 
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/settid.h>
 #include <darlingserver/rpc.h>
 
 int pthread_obj_size;
@@ -126,6 +127,7 @@ void pthread_entry_point_wrapper(void* self, int thread_port, void* funptr,
 	sigexc_thread_setup();
 
 	set_thread_handles((uintptr_t) self);
+	__assumed_ids_thread_start(self);
 
 	// No additional function calls should occur beyond this point. Otherwise, we will risk our
 	// registers being call-clobbered. I recommend reading the following doc for more details:
