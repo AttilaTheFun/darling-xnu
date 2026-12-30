@@ -9,6 +9,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/common/simple.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/mount/null_view.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
@@ -205,6 +206,21 @@ int statfs_extra_root(int i, char* out, unsigned long outsize, unsigned long lon
 	return 0;
 }
 
+// The view that a downloaded app runs from at its first start (null_view.h): one volume for macOS, though Linux has two
+// mounts there, the folder and the app in it. `on` is the first one's Linux path.
+void statfs_fill_null_view(const char* on, const char* from, unsigned int owner, struct bsd_statfs64* buf)
+{
+	struct linux_stat st;
+
+	statfs_mount_path_to_darling(on, buf->f_mntonname, sizeof(buf->f_mntonname));
+	strlcpy(buf->f_fstypename, "nullfs", sizeof(buf->f_fstypename));
+	strlcpy(buf->f_mntfromname, from, sizeof(buf->f_mntfromname));
+	buf->f_flags = NULL_VIEW_FLAGS;
+	buf->f_owner = owner;
+	if (LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, on, &st, 0) == 0)
+		buf->f_fsid = (unsigned int) st.st_dev;
+}
+
 // Fills mount point, fs type and source of the mount holding linux_path (a Linux path).
 void statfs_fill_mount_info(const char* linux_path, unsigned long long dev, struct bsd_statfs64* buf)
 {
@@ -213,6 +229,8 @@ void statfs_fill_mount_info(const char* linux_path, unsigned long long dev, stru
 	char best[1024];
 	int max_len = -1;
 	int fd;
+	struct null_view view;
+	int in_view = 0;
 
 	buf->f_mntonname[0] = 0;
 	buf->f_fstypename[0] = 0;
@@ -243,6 +261,13 @@ void statfs_fill_mount_info(const char* linux_path, unsigned long long dev, stru
 			len = 0;
 		if (strncmp(mnton, linux_path, len) != 0 || (linux_path[len] != '/' && linux_path[len] != 0))
 			continue;
+		const char* from;
+		if (null_view_is(mnton, fstype, mntfrom, saveptr ? saveptr : "", &view.owner, &from))
+		{
+			strlcpy(view.on, mnton, sizeof(view.on));
+			strlcpy(view.from, from, sizeof(view.from));
+			in_view = 1;
+		}
 		// Later lines win on equal length (mounts stacked on the same point).
 		if (len < max_len)
 			continue;
@@ -257,6 +282,12 @@ void statfs_fill_mount_info(const char* linux_path, unsigned long long dev, stru
 	}
 
 	close_internal(fd);
+
+	if (in_view)
+	{
+		statfs_fill_null_view(view.on, view.from, view.owner, buf);
+		return;
+	}
 
 	// x86Sim: linux_path is on a file system the mount point is not (unmounted btrfs subvolume).
 	if (dev != 0 && max_len >= 0)

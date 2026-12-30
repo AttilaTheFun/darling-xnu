@@ -70,6 +70,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/mman/madvise.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/mman/msync.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/mount/fmount.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/mount/unmount.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/accept.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/bind.h>
@@ -575,6 +576,7 @@ void* __bsd_syscall_table[BSD_SYSCALL_TABLE_SIZE] = {
 	[524] = sys_setattrlistat,
 	[598] = sys_x86sim_inotify, // x86Sim: Darling-private, see x86sim_inotify.c
 	[599] = sys_x86sim_memfd_for_region, // x86Sim: Darling-private (spike3/metal)
+	[526] = sys_fmount,
 	[527] = sys_ntp_adjtime,
   [538] = sys_task_inspect_for_pid,
 	[539] = sys_task_read_for_pid,

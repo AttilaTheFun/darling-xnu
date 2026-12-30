@@ -117,6 +117,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/bpf/bpf_device.c
 	src/xnu_syscall/bsd/helper/bpf/bpf_program.c
 
+	src/xnu_syscall/bsd/helper/mount/null_view.c
 	src/xnu_syscall/bsd/helper/stat/guest_mount.c
 	src/xnu_syscall/bsd/helper/stat/mount_options.c
 
@@ -220,6 +221,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/mman/madvise.c
 	src/xnu_syscall/bsd/impl/mman/mman.c
 	src/xnu_syscall/bsd/impl/mman/msync.c
+	src/xnu_syscall/bsd/impl/mount/fmount.c
 	src/xnu_syscall/bsd/impl/mount/unmount.c
 	src/xnu_syscall/bsd/impl/network/accept.c
 	src/xnu_syscall/bsd/impl/network/bind.c

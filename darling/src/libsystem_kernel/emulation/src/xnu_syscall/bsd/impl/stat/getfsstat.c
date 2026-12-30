@@ -1,6 +1,7 @@
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/getfsstat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/mount/null_view.h>
 
 #include <stddef.h>
 #include <sys/fcntl.h>
@@ -15,6 +16,8 @@
 
 extern char *strtok_r(char *str, const char *delim, char **saveptr);
 extern unsigned long strlcpy(char* dst, const char* src, unsigned long size);
+extern unsigned long strlen(const char* str);
+extern int strncmp(const char* s1, const char* s2, unsigned long len);
 
 long sys_getfsstat(struct bsd_statfs* buf, int bufsize, int flags)
 {
@@ -73,8 +76,43 @@ static int getfsstat_dev_is_mount(unsigned long long dev)
 	return found;
 }
 
+// A view that a downloaded app runs from (null_view.h) is one volume, though Linux has two mounts there: the second comes right
+// after it and is left out. `line` is one of /proc/self/mounts; `view` keeps where the last view is.
+// 0: neither; 1: a view, described by `owner` and `from` (which has the room of `line`); -1: to be left out.
+static int getfsstat_view(const char* line, char* view, unsigned long view_size, unsigned int* owner, char* from)
+{
+	char fields[512];
+	char* saveptr;
+	char* source;
+	char* on;
+	char* type;
+	const char* path;
+	unsigned long length = strlen(view);
+
+	if (strncmp(line, "nullfs:", 7) != 0 && length == 0)
+		return 0;
+	strlcpy(fields, line, sizeof(fields));
+	source = strtok_r(fields, " ", &saveptr);
+	on = source ? strtok_r(NULL, " ", &saveptr) : NULL;
+	type = on ? strtok_r(NULL, " ", &saveptr) : NULL;
+	if (type == NULL)
+		return 0;
+	statfs_unescape_mount_path(source);
+	statfs_unescape_mount_path(on);
+	if (null_view_is(on, type, source, saveptr ? saveptr : "", owner, &path))
+	{
+		strlcpy(view, on, view_size);
+		strlcpy(from, path, sizeof(fields));
+		return 1;
+	}
+	return length != 0 && strncmp(on, view, length) == 0 && on[length] == '/' ? -1 : 0;
+}
+
 long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
 {
+	char view[1024] = "";
+	char view_from[512];
+	unsigned int view_owner;
 	int fd;
 	struct simple_readline_buf rbuf;
 	char line[512];
@@ -91,7 +129,10 @@ long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
 		char* p;
 		char* saveptr;
 		struct linux_statfs64 lbuf;
+		const int is_view = getfsstat_view(line, view, sizeof(view), &view_owner, view_from);
 
+		if (is_view < 0)
+			continue;
 		if (buf != NULL)
 		{
 			if (bufsize < sizeof(struct bsd_statfs64) * (count+1))
@@ -153,6 +194,8 @@ long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
 				strlcpy(lpath, buf[count].f_mntonname, sizeof(lpath));
 				statfs_mount_path_to_darling(lpath, buf[count].f_mntonname, sizeof(buf[count].f_mntonname));
 			}
+			if (is_view)
+				statfs_fill_null_view(view, view_from, view_owner, &buf[count]);
 		}
 
 		count++;

@@ -9,6 +9,7 @@
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/mount/null_view.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/mount_options.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/mount_table.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
@@ -131,7 +132,14 @@ long sys_unmount(const char* path, int flags)
 	if (unmount_is_guest_root(vc.path))
 		return sys_geteuid() == 0 ? -EBUSY : -EPERM;
 
-	ret = LINUX_SYSCALL(__NR_umount2, vc.path, (flags & BSD_MNT_FORCE) ? LINUX_MNT_DETACH : 0);
+	// the view of an app at its first start: its owner's to take away, or root's
+	ret = null_view_unmount(vc.path, (flags & BSD_MNT_FORCE) != 0, (unsigned int) sys_geteuid());
+	if (ret <= 0)
+		return ret == 0 ? 0 : errno_linux_to_bsd(ret);
+
+	// (as on macOS, anything else is for root to unmount, or for the user who mounted it: Linux may allow more, where every
+	// process of the guest's has the privilege)
+	ret = sys_geteuid() != 0 ? -LINUX_EPERM : LINUX_SYSCALL(__NR_umount2, vc.path, (flags & BSD_MNT_FORCE) ? LINUX_MNT_DETACH : 0);
 	if (ret == 0)
 		return 0;
 	if (ret != -LINUX_EPERM && ret != -LINUX_EACCES)

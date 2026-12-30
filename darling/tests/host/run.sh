@@ -21,7 +21,7 @@ if [ $# -gt 0 ] && git -C "$xnu" rev-parse -q --verify "$1^{commit}" >/dev/null 
 	rev=$1
 	shift
 fi
-tests=${*:-proc-stat rlimit symlinkat waitid iflist2}
+tests=${*:-proc-stat rlimit symlinkat waitid iflist2 null-view}
 
 out=${XNU_HOST_TEST_DIR:-${TMPDIR:-/tmp}/xnu-host-tests}/${rev:-worktree}
 rm -rf "$out"
@@ -41,6 +41,9 @@ DFLAGS="-nostdinc -DDARLING -DDARWIN -D_DARWIN_C_SOURCE -D_POSIX_C_SOURCE -D__AP
 	-I$darling/basic-headers -I$darling/$sdk -I$darling/build/$sdk -I$xnu/darling/src/libsystem_kernel \
 	-isystem $($CC -print-resource-dir)/include -Ulinux -Wno-error=implicit-function-declaration \
 	-Wno-error=int-conversion -std=gnu99 -fno-builtin -fno-stack-protector -w -O1 -g"
+
+# (what a Darwin compiler says of an Apple chip, and one for Linux doesn't)
+case $(uname -m) in aarch64 | arm64) DFLAGS="$DFLAGS -D__arm64__=1 -D__arm64=1 -D__LITTLE_ENDIAN__=1" ;; esac
 
 # darling_cc <output.o> <source.c>: a source built as libsystem_kernel builds it, for Linux
 darling_cc() {
@@ -95,6 +98,14 @@ build_iflist2() {
 	darling_cc "$out/rtnetlink.o" "$src/xnu_syscall/bsd/helper/network/rtnetlink.c" &&
 	$CC -o "$out/iflist2" "$out/iflist2.o" "$out/sysctl_net.o" "$out/ifinfo.o" "$out/rtnetlink.o" "$out/errno.o" \
 		"$out/shim.o"
+}
+
+# (null-view needs root, and skips itself without)
+build_null_view() {
+	$CC -g -O1 -w -c "$here/null-view.c" -o "$out/null-view-test.o" &&
+	darling_cc "$out/null_view.o" "$src/xnu_syscall/bsd/helper/mount/null_view.c" &&
+	darling_cc "$out/fmount.o" "$src/xnu_syscall/bsd/impl/mount/fmount.c" &&
+	$CC -pthread -o "$out/null-view" "$out/null-view-test.o" "$out/null_view.o" "$out/fmount.o" "$out/errno.o" "$out/shim.o"
 }
 
 $CC -g -O1 -c "$here/shim.c" -o "$out/shim.o" || exit 2
