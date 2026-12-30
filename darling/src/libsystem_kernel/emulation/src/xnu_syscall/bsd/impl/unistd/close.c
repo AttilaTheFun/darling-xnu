@@ -148,6 +148,7 @@ long sys_close_nocancel(int fd)
 	bpf_device_close(fd);
 
 	ret = LINUX_SYSCALL1(__NR_close, fd);
+	sockuser_forget(fd); // (a call beside this one may have looked at it again)
 	fd_wait_closed(closing);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
@@ -160,6 +161,7 @@ long close_internal(int fd)
 	int ret;
 
 	socket_nosigpipe_close(fd);
+	sockuser_forget(fd);
 
 	ret = LINUX_SYSCALL1(__NR_close, fd);
 	if (ret < 0)

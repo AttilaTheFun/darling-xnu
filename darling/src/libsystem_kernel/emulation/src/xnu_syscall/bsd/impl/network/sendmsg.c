@@ -13,6 +13,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/route.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 extern void *malloc(__SIZE_TYPE__ size);
 extern void free(void* ptr);
@@ -43,6 +44,7 @@ static long sys_sendmsg_common(int socket, const struct bsd_msghdr* msg, int fla
 			&route_ret))
 		return route_ret;
 
+	sockuser_used(socket);
 	if (CONNECT_LIMIT_ACTIVE())
 		sockextra_connect_over(socket); // sockextra.h
 

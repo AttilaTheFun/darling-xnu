@@ -12,6 +12,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/route.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 extern void *memcpy(void *dest, const void *src, __SIZE_TYPE__ n);
 
@@ -46,6 +47,7 @@ static long sys_sendto_common(int fd, const void* buffer, unsigned long length,
 	if (CONNECT_LIMIT_ACTIVE())
 		sockextra_connect_over(fd); // sockextra.h
 
+	sockuser_used(fd);
 	if (socklen > 512)
 		return -EINVAL;
 

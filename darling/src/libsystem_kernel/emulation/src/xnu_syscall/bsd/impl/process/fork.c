@@ -30,6 +30,7 @@
 #include <darling/emulation/xnu_syscall/mach/impl/mach_traps.h>
 
 #include <darlingserver/rpc.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 extern _libkernel_functions_t _libkernel_functions;
 extern mach_port_t mach_task_self_;
@@ -115,6 +116,7 @@ long sys_fork(void)
 		nofile_limit_postfork_child();
 		bpf_device_postfork_child();
 		fd_wait_postfork_child();
+		sockuser_postfork_child();
 		__assumed_ids_postfork_child();
 		aio_postfork_child(); // x86Sim
 

@@ -147,6 +147,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/network/sockutil.c
 	src/xnu_syscall/bsd/helper/network/nosigpipe.c
 	src/xnu_syscall/bsd/helper/network/peercred.c
+	src/xnu_syscall/bsd/helper/network/sockuser.c
 	src/xnu_syscall/bsd/helper/network/tcpinfo.c
 	src/xnu_syscall/bsd/helper/network/sockextra.c
 

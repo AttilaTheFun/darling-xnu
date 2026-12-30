@@ -6,6 +6,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 
 extern void *memcpy(void *dest, const void *src, __SIZE_TYPE__ n);
@@ -30,6 +31,7 @@ long sys_bind(int fd, const void* name, int socklen)
 	if (ret < 0)
 		return ret;
 
+	sockuser_used(fd);
 #ifdef __NR_socketcall
 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_BIND, ((long[6]) { fd, fixed, socklen }));
 #else

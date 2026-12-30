@@ -10,6 +10,7 @@
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/ioctl/termios.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 #define LINUX_TCGETA 0x5405
 
@@ -53,6 +54,7 @@ static long sys_read_common(int fd, void* mem, int len, bool cancelable)
 	if (bpf_device_fd_count && bpf_device_read(fd, mem, len, &bpf_ret))
 		return bpf_ret;
 
+	sockuser_used(fd);
 	ret = fd_wait_syscall(cancelable, fd, (long) mem, len, 0, 0, 0, __NR_read);
 	if (ret < 0)
 	{

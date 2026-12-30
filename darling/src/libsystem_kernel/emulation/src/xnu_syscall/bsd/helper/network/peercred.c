@@ -36,10 +36,11 @@ extern void* memset(void* dest, int c, __SIZE_TYPE__ n);
 #endif
 
 // Linux sorts the groups, so each says which piece it is: 0x7b, the piece's number, and 16 bits of it. Piece 0 is the number of
-// groups, 1 and 2 are the user's halves, 3 and 4 the first group's, and so on.
+// groups, 1 and 2 are the user's halves, 3 and 4 the first group's, and so on. The last three are the number's 48 bits.
 #define PIECE 0x7b000000u
 #define IS_PIECE(group) (((group) & 0xff000000u) == PIECE)
-#define PIECES_MAX (3 + 2 * NGROUPS)
+#define NUMBER_PIECE (3 + 2 * NGROUPS)
+#define PIECES_MAX (NUMBER_PIECE + 3)
 
 static int add_id(unsigned int* pieces, int count, unsigned int id)
 {
@@ -48,7 +49,7 @@ static int add_id(unsigned int* pieces, int count, unsigned int id)
 	return count + 2;
 }
 
-void peercred_note(struct peercred_noted* noted, int of_process)
+void peercred_note(struct peercred_noted* noted, int of_process, uint64_t number)
 {
 	int32_t uid, gid;
 	unsigned int groups[NGROUPS], all[PEERCRED_LINUX_GROUPS_MAX + PIECES_MAX];
@@ -70,6 +71,8 @@ void peercred_note(struct peercred_noted* noted, int of_process)
 	count = add_id(all, count, uid);
 	for (long i = 0; i < group_count; ++i)
 		count = add_id(all, count, groups[i]);
+	for (int i = 0; number != 0 && i < 3; ++i)
+		all[count++] = PIECE | (unsigned int) (NUMBER_PIECE + i) << 16 | (unsigned int) (number >> 16 * i & 0xffff);
 
 	// (pieces among the thread's own: this is a signal's handler, inside another such call)
 	noted->count = LINUX_SYSCALL(L_GETGROUPS, PEERCRED_LINUX_GROUPS_MAX, noted->groups);
@@ -94,6 +97,37 @@ int peercred_is_unix(int fd)
 	unsigned int len = sizeof(domain);
 	long ret = linux_getsockopt(fd, L_SOL_SOCKET, L_SO_DOMAIN, &domain, &len);
 	return ret < 0 ? (int) ret : domain == L_AF_UNIX;
+}
+
+uint64_t peercred_number(int fd)
+{
+	unsigned int all[PEERCRED_LINUX_GROUPS_MAX + PIECES_MAX];
+	unsigned int len = sizeof(all), have = 0;
+	uint64_t number = 0;
+
+	if (linux_getsockopt(fd, L_SOL_SOCKET, L_SO_PEERGROUPS, all, &len) < 0)
+		return 0;
+	for (unsigned int i = 0; i < len / sizeof(all[0]); ++i) {
+		unsigned int piece = ((all[i] >> 16) & 0xff) - NUMBER_PIECE;
+		if (IS_PIECE(all[i]) && piece < 3) {
+			number |= (uint64_t) (all[i] & 0xffff) << 16 * piece;
+			have |= 1u << piece;
+		}
+	}
+	return have == 7 ? number : 0;
+}
+
+long peercred_copyout(const void* value, unsigned int size, void* optval, int* optlen)
+{
+	if (optlen == NULL)
+		return -EFAULT;
+	unsigned int room = optval == NULL ? 0 : *optlen < 0 ? 0 : (unsigned int) *optlen;
+	if (room > size)
+		room = size;
+	if (room > 0)
+		memcpy(optval, value, room);
+	*optlen = room;
+	return 0;
 }
 
 static int put_together(const unsigned int* all, int count, struct xucred* cred)
@@ -160,14 +194,5 @@ long peercred_get(int fd, void* optval, int* optlen)
 		cred.cr_groups[0] = gid;
 	}
 
-	if (optlen == NULL)
-		return -EFAULT;
-	// as XNU's sooptcopyout(): as much of it as there is room for
-	unsigned int room = optval == NULL ? 0 : *optlen < 0 ? 0 : (unsigned int) *optlen;
-	if (room > sizeof(cred))
-		room = sizeof(cred);
-	if (room > 0)
-		memcpy(optval, &cred, room);
-	*optlen = room;
-	return 0;
+	return peercred_copyout(&cred, sizeof(cred), optval, optlen);
 }

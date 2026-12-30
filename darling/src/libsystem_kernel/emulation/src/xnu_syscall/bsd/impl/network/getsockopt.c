@@ -16,6 +16,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/tcpinfo.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 extern void* memcpy(void* dest, const void* src, __SIZE_TYPE__ n);
 
@@ -84,6 +85,9 @@ long sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen)
 		if (ret)
 			return peercred_get(fd, optval, optlen);
 	}
+	// (2 to 6: LOCAL_PEERPID, LOCAL_PEEREPID, LOCAL_PEERUUID, LOCAL_PEEREUUID, LOCAL_PEERTOKEN)
+	if (level == 0 && optname >= 2 && optname <= 6 && peercred_is_unix(fd) == 1)
+		return sockuser_get(fd, optname, optval, optlen);
 
 	if (ROUTE_SOCKET_ACTIVE() && route_socket_sockopt(fd, 0, level, optname, optval, optlen, &route_ret))
 		return route_ret;

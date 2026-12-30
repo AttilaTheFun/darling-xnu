@@ -8,6 +8,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/network/socket.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 long sys_shutdown(int fd, int how)
 {
@@ -19,6 +20,7 @@ long sys_shutdown(int fd, int how)
 	if (LINUX_SYSCALL(__NR_getsockopt, fd, 1 /* SOL_SOCKET */, 30 /* SO_ACCEPTCONN */, &listening, &size) == 0 && listening)
 		return -ENOTCONN;
 #endif
+	sockuser_shutdown(fd, how);
 
 #ifdef __NR_socketcall
 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SHUTDOWN,

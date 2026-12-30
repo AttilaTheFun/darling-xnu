@@ -27,6 +27,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/mkdir.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/csops.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 #include <stdint.h>
 #include <sys/errno.h>
 
@@ -72,6 +73,7 @@ static long parse_num(const char** p)
 // transaction.
 static void js_close(int fd)
 {
+	sockuser_forget(fd); // (sys_read() and sys_write() looked at it)
 	LINUX_SYSCALL1(__NR_close, fd);
 }
 
