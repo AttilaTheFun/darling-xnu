@@ -13,6 +13,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/route.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 long sys_socket(int domain, int type, int protocol)
 {
@@ -72,6 +73,7 @@ long sys_socket(int domain, int type, int protocol)
 	ret = nofile_limit_check_new(ret);
 	if (ret >= 0)
 		socket_nosigpipe_close(ret); // a number closed behind our back (fork guard table) keeps no stale flag
+	sockuser_forget(ret);
 	return ret;
 }
 

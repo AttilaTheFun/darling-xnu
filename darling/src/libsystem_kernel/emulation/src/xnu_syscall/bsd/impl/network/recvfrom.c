@@ -11,6 +11,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 extern void *memcpy(void *dest, const void *src, __SIZE_TYPE__ n);
 
@@ -37,6 +38,7 @@ static long sys_recvfrom_common(int fd, void* buf, unsigned long len,
 	int cap = socklen ? *socklen : 0;
 	struct sockaddr_fixup* fixed;
 
+	sockuser_used(fd);
 	linux_flags = msgflags_bsd_to_linux(flags);
 
 #ifdef __NR_socketcall

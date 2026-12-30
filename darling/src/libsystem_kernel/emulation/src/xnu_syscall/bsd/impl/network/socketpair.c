@@ -12,6 +12,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/peercred.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 long sys_socketpair(int domain, int type, int protocol, int sv[2])
 {
@@ -34,7 +35,7 @@ long sys_socketpair(int domain, int type, int protocol, int sv[2])
 	}
 
 	if (domain == PF_LOCAL)
-		peercred_note(&noted, 0);
+		peercred_note(&noted, 0, 0);
 
 #ifdef __NR_socketcall
 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SOCKETPAIR,
@@ -56,6 +57,8 @@ long sys_socketpair(int domain, int type, int protocol, int sv[2])
 	else {
 		socket_nosigpipe_close(sv[0]);
 		socket_nosigpipe_close(sv[1]);
+		if (domain == PF_LOCAL)
+			sockuser_paired(sv);
 	}
 
 	return ret;

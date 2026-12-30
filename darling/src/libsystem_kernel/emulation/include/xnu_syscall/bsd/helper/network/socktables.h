@@ -4,17 +4,20 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/route.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 // The tables the network helpers keep, and the descriptor events they follow. Each is checked through its gate, so a
 // process without one pays a load.
 // - route.h: routing sockets, per descriptor number;
 // - sostate.h: held errors and EVFILT_SOCK's watches, per socket (its cookie): a copy of a descriptor needs nothing;
-// - nosigpipe.h: SO_NOSIGPIPE, per descriptor number.
+// - nosigpipe.h: SO_NOSIGPIPE, per descriptor number;
+// - sockuser.h: which Unix socket's record a descriptor number is.
 // libkqueue's own hooks (for-libkqueue.h's kqueue_closed_fd(), kqueue_dup()) are called beside these.
 
 // Descriptor fd is about to be closed (its socket is still there to be looked up).
 static inline void socket_tables_close(int fd)
 {
+	sockuser_forget(fd);
 	// before the number can be reused for another routing socket
 	if (ROUTE_SOCKET_ACTIVE())
 		route_socket_close(fd);
@@ -34,6 +37,7 @@ static inline unsigned long long socket_tables_replacing(int fd)
 // that fails leaves fd as it was.
 static inline void socket_tables_replaced(int fd, unsigned long long replacing)
 {
+	sockuser_forget(fd);
 	if (ROUTE_SOCKET_ACTIVE())
 		route_socket_close(fd);
 	socket_errors_forget(replacing);
@@ -44,6 +48,7 @@ static inline void socket_tables_replaced(int fd, unsigned long long replacing)
 // Descriptor copy is now a copy of fd (dup, dup2, F_DUPFD).
 static inline void socket_tables_dup(int fd, int copy)
 {
+	sockuser_forget(copy);
 	if (ROUTE_SOCKET_ACTIVE())
 		route_socket_dup(fd, copy);
 	if (NOSIGPIPE_ACTIVE())

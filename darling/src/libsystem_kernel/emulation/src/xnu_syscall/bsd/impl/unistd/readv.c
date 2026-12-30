@@ -6,6 +6,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 static long sys_readv_common(int fd, struct iovec* iovp, unsigned int len, bool cancelable);
 
@@ -24,6 +25,7 @@ static long sys_readv_common(int fd, struct iovec* iovp, unsigned int len, bool 
 {
 	int ret;
 
+	sockuser_used(fd);
 	ret = fd_wait_syscall(cancelable, fd, (long) iovp, len, 0, 0, 0, __NR_readv);
 	if (ret < 0)
 		ret = fd_wait_read_result(fd, ret);

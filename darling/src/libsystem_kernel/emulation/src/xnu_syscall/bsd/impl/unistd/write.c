@@ -16,6 +16,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/sendto.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 static long sys_write_common(int fd, const void* mem, int len, bool cancelable);
 
@@ -45,6 +46,7 @@ static long sys_write_common(int fd, const void* mem, int len, bool cancelable)
 	if (ROUTE_SOCKET_ACTIVE() && route_socket_write(fd, mem, len, 0, &route_ret))
 		return route_ret;
 
+	sockuser_used(fd);
 	if (CONNECT_LIMIT_ACTIVE())
 		sockextra_connect_over(fd); // sockextra.h
 

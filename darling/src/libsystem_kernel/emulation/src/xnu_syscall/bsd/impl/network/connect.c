@@ -6,6 +6,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sostate.h>
@@ -84,6 +85,7 @@ static long sys_connect_common(int fd, const void* name, int socklen, bool cance
 	if (ret < 0)
 		return ret;
 
+	sockuser_used(fd);
 	if (((const struct sockaddr*) name)->sa_family != AF_UNSPEC && stream_already_connected(fd)) {
 		if (CONNECT_LIMIT_ACTIVE())
 			sockextra_connect_over(fd);
@@ -94,8 +96,9 @@ static long sys_connect_common(int fd, const void* name, int socklen, bool cance
 
 	const int is_unix = ((const struct sockaddr*) name)->sa_family == AF_UNIX;
 	struct peercred_noted noted;
+	uint64_t number = 0;
 	if (is_unix)
-		peercred_note(&noted, 0);
+		peercred_note(&noted, 0, number = sockuser_connects(fd));
 
 #ifdef __NR_socketcall
 	ret = LINUX_SYSCALL_C(cancelable, __NR_socketcall, LINUX_SYS_CONNECT, ((long[6]) { fd, fixed, socklen }));
@@ -103,8 +106,11 @@ static long sys_connect_common(int fd, const void* name, int socklen, bool cance
 	ret = LINUX_SYSCALL_C(cancelable, __NR_connect, fd, fixed, socklen);
 #endif
 
-	if (is_unix)
+	if (is_unix) {
 		peercred_noted(&noted);
+		if (ret == 0)
+			sockuser_connected(fd, number);
+	}
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);

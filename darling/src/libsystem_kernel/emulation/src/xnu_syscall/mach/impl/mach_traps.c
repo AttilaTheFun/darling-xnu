@@ -19,6 +19,7 @@
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
 #include <darling/emulation/conversion/mman/duct_mman.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
@@ -460,6 +461,7 @@ static kern_return_t x86sim_protect_max(unsigned long start, unsigned long end, 
 			mprotect((void*)covered, b - covered, cur & max);
 		covered = b;
 	}
+	sockuser_forget(fd); // (read with sys_read())
 	LINUX_SYSCALL(__NR_close, fd);
 	return covered >= end ? KERN_SUCCESS : KERN_INVALID_ADDRESS;
 }

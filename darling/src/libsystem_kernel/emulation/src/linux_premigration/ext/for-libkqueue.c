@@ -10,6 +10,7 @@
 #include <darling/emulation/linux_premigration/signal/sigexc.h>
 
 #include <darlingserver/rpc.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 int _dserver_rpc_kqchan_mach_port_open_4libkqueue(uint32_t port_name, void* receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, int* out_socket) {
 	return dserver_rpc_kqchan_mach_port_open(port_name, receive_buffer, receive_buffer_size, saved_filter_flags, out_socket);
@@ -21,6 +22,8 @@ int _dserver_rpc_kqchan_proc_open_4libkqueue(int32_t pid, uint32_t flags, int* o
 
 int _dup_4libkqueue(int fd) {
 	int ret;
+
+	sockuser_used(fd); // (a knote for it: soo_kqfilter())
 
 	// close-on-exec, as the other descriptors libkqueue makes are: a knote's copy must not keep the socket (or
 	// file) open in a program this one execs

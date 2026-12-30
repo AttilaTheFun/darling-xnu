@@ -10,6 +10,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/route.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 static long sys_writev_common(int fd, struct iovec* iovp, unsigned int len, bool cancelable);
 
@@ -32,6 +33,7 @@ static long sys_writev_common(int fd, struct iovec* iovp, unsigned int len, bool
 	if (ROUTE_SOCKET_ACTIVE() && route_socket_writev(fd, iovp, len, 0, EINVAL, &route_ret))
 		return route_ret;
 
+	sockuser_used(fd);
 	if (CONNECT_LIMIT_ACTIVE())
 		sockextra_connect_over(fd); // sockextra.h
 

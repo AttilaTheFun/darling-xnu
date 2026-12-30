@@ -6,10 +6,17 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 struct ppoll_timespec {
     long    tv_sec;         /* seconds */
     long    tv_nsec;        /* nanoseconds */
+};
+
+struct pollfd {
+	int fd;
+	short events;
+	short revents;
 };
 
 static long sys_poll_common(struct pollfd* fds, unsigned int nfds, int timeout, bool cancelable);
@@ -28,6 +35,12 @@ long sys_poll_nocancel(struct pollfd* fds, unsigned int nfds, int timeout)
 static long sys_poll_common(struct pollfd* fds, unsigned int nfds, int timeout, bool cancelable)
 {
 	int ret;
+
+	for (unsigned int i = 0; fds != NULL && i < nfds && nfds <= SOCKUSER_FDS; ++i) {
+		// (macOS' poll() makes a knote for each, and none for one that asks for nothing. Its select() makes no such use.)
+		if (fds[i].fd >= 0 && fds[i].events != 0)
+			sockuser_used(fds[i].fd);
+	}
 
 	#if defined(__NR_poll)
 		ret = LINUX_SYSCALL_C(cancelable, __NR_poll, fds, nfds, timeout);

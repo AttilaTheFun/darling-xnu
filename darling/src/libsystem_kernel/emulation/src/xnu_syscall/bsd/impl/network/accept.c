@@ -17,6 +17,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 static long sys_accept_common(int fd, void* from, int* socklen, bool cancelable);
 
@@ -50,6 +51,7 @@ static long sys_accept_common(int fd, void* from, int* socklen, bool cancelable)
 	else if ((ret = nofile_limit_check_new(ret)) >= 0)
 	{
 		int accepted_fd = ret;
+		sockuser_accepted(accepted_fd);
 
 		if (from != NULL && socklen != NULL)
 		{

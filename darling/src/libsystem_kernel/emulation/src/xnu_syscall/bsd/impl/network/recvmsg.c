@@ -14,6 +14,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/fd_wait.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/sockextra.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/sockuser.h>
 
 extern void *malloc(__SIZE_TYPE__ size);
 extern void free(void* ptr);
@@ -68,6 +69,7 @@ static long sys_recvmsg_common(int socket, struct bsd_msghdr* msg, int flags, bo
 		lmsg.msg_controllen = 0;
 	}
 
+	sockuser_used(socket);
 	lmsg.msg_flags = 0; // set on return
 
 	linux_flags = msgflags_bsd_to_linux(flags);
