@@ -15,6 +15,7 @@
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/other/mach/foreign_hook.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/settid.h>
 #include <darling/emulation/common/guarded/table.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/socktables.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
@@ -73,6 +74,8 @@ long sys_fork(void)
 {
 	int ret;
 	int wdfd = get_perthread_wd();
+	int32_t assumed_uid, assumed_gid;
+	bool assumed = __assumed_ids(&assumed_uid, &assumed_gid);
 	kqueue_child_reset_resolve();
 	unsigned long long psynch_sigmask;
 
@@ -112,6 +115,7 @@ long sys_fork(void)
 		nofile_limit_postfork_child();
 		bpf_device_postfork_child();
 		fd_wait_postfork_child();
+		__assumed_ids_postfork_child();
 		aio_postfork_child(); // x86Sim
 
 		// create a new dserver RPC socket
@@ -136,6 +140,8 @@ long sys_fork(void)
 			__simple_printf("Failed to checkin with darlingserver after fork\n");
 			__simple_abort();
 		}
+		if (assumed)
+			__assumed_ids_to_child(assumed_uid, assumed_gid);
 		// The child's own name for its task, which this emulation compares targets with (the vm traps). It is most often
 		// the parent's, as names are given in order; but a signal handled just before takes that name for its thread
 		// port. The program's libsystem_kernel asks for itself (_mach_fork_child), and its allocations then failed.

@@ -6,6 +6,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/settid.h>
 
 #include <darlingserver/rpc.h>
 
@@ -61,7 +62,8 @@ void __getuidgid(int32_t* uid, int32_t* gid) {
 
 int __files_have_owners(void) {
 	int32_t uid;
-	__getuidgid(&uid, NULL);
+	if (!__assumed_ids(&uid, NULL))
+		__getuidgid(&uid, NULL);
 	return uid >= 501; // (nobody, -2, is a service too)
 };
 
@@ -115,31 +117,30 @@ long __setrealids(int32_t uid, int32_t gid) {
 	return ret < 0 ? errno_linux_to_bsd(ret) : 0;
 };
 
-long __seteuid_keeping_real(int32_t euid) {
-	int32_t now = -1, real_kept = -1, gid_kept = -1;
-	__getuidgid(&now, NULL);
-	__getrealids(&real_kept, &gid_kept);
-	int32_t real = real_kept != -1 ? real_kept : now;
-	long ret = __setuidgid(euid, -1);
-	if (ret == 0) {
-		__setrealids(real != euid ? real : -1, gid_kept);
-	}
-	return ret;
-};
+// the server decides, as XNU does (its ids-rule.h), and answers with the IDs as they are now, refused or not
+long __change_ids(enum dserver_change_ids_how how, int32_t first, int32_t second) {
+	int32_t uid = -1, gid = -1, real_uid = -1, real_gid = -1;
 
-long __setuid_real_too(int32_t uid) {
-	long ret = __setuidgid(uid, -1);
+	libsimple_rwlock_lock_write(&uidgid_rwlock);
+	int ret = dserver_rpc_change_ids(how, first, second, &uid, &gid, &real_uid, &real_gid);
 	if (ret == 0) {
-		int32_t gid_kept = -1;
-		__getrealids(NULL, &gid_kept);
-		__setrealids(-1, gid_kept);
+		stored_uid = uid;
+		stored_gid = gid;
+		kept_uid = real_uid;
+		kept_gid = real_gid;
+	} else {
+		ret = errno_linux_to_bsd(ret);
 	}
+	libsimple_rwlock_unlock_write(&uidgid_rwlock);
+
 	return ret;
 };
 
 long sys_getuid(void)
 {
 	int32_t uid, real_kept = -1;
+	if (__assumed_ids(&uid, NULL))
+		return (uint32_t) uid;
 	__getrealids(&real_kept, NULL);
 	if (real_kept != -1)
 		return (uint32_t) real_kept;

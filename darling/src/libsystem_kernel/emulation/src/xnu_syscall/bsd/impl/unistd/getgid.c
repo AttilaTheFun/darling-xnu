@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/settid.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
@@ -11,6 +12,8 @@
 long sys_getgid(void)
 {
 	int32_t gid, real_kept = -1;
+	if (__assumed_ids(NULL, &gid))
+		return (uint32_t) gid;
 	__getrealids(NULL, &real_kept);
 	if (real_kept != -1)
 		return (uint32_t) real_kept;

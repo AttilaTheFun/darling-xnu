@@ -14,6 +14,7 @@
 #include <darling/emulation/xnu_syscall/machdep/impl/tls.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_traps.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/settid.h>
 #include <darling/emulation/common/simple.h>
 
 #include <darlingserver/rpc.h>
@@ -79,6 +80,9 @@ long sys_bsdthread_create(void* thread_start, void* arg,
 	ret = darling_thread_create((void**) stack, pthread_entry_point_wrapper, thread_start,
 			arg, stacksize, flags);
 #else
+	if (!__assumed_ids_pass_on(pthread))
+		return -EAGAIN;
+
 	void* created = __darling_thread_create(((uintptr_t)stack), pthread_obj_size,
 			pthread_entry_point_wrapper, thread_start, arg, (uintptr_t) stack, flags,
 			&callbacks, pthread);
@@ -87,8 +91,10 @@ long sys_bsdthread_create(void* thread_start, void* arg,
 	// be created. Report that as a resource shortage, which is the error
 	// pthread_create() documents for it; returning NULL would tell libpthread
 	// that the thread was started.
-	if (created == NULL)
+	if (created == NULL) {
+		__assumed_ids_not_started(pthread);
 		return -EAGAIN;
+	}
 
 	return (long) created;
 #endif

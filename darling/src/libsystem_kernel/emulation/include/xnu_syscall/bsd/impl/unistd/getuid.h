@@ -7,8 +7,18 @@ long sys_getuid(void);
 
 void __getuidgid(int32_t* uid, int32_t* gid);
 long __setuidgid(int32_t uid, int32_t gid);
-long __seteuid_keeping_real(int32_t euid);
-long __setuid_real_too(int32_t uid);
+
+// how __change_ids() changes them: `how` of the server's change_ids call
+enum dserver_change_ids_how {
+	change_ids_setuid = 0,
+	change_ids_seteuid = 1,
+	change_ids_setreuid = 2,
+	change_ids_setgid = 3,
+	change_ids_setegid = 4,
+	change_ids_setregid = 5,
+};
+long __change_ids(enum dserver_change_ids_how how, int32_t first, int32_t second);
+
 void __getrealids(int32_t* uid, int32_t* gid);
 long __setrealids(int32_t uid, int32_t gid);
 
