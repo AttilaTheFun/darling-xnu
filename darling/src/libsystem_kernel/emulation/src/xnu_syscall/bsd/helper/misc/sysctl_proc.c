@@ -467,6 +467,36 @@ static bool proc_is_zombie(const char* name)
 	return end != NULL && end[1] == ' ' && end[2] == 'Z';
 }
 
+// The process that started this one, or 0.
+static int proc_parent(int pid)
+{
+	char path[56], stat[1024];
+	char* rest = stat;
+
+	__simple_sprintf(path, "/proc/%d/stat", pid);
+	if (!read_string(path, stat, sizeof(stat)))
+		return 0;
+	skip_stat_elems(&rest, 3); // its number, name and state
+	const char* parent = next_stat_elem(&rest);
+	return parent != NULL ? __simple_atoi(parent, NULL) : 0;
+}
+
+void darling_proc_owner(int pid, int* uid, int* gid, int* ruid, int* rgid)
+{
+	int32_t u = -1, g = -1, ru = -1, rg = -1;
+	// (a new process that hasn't made a call yet is still its parent's copy, and has its parent's ids)
+	if (dserver_rpc_process_owner(pid, &u, &g, &ru, &rg) != 0
+		&& ((pid = proc_parent(pid)) <= 0 || dserver_rpc_process_owner(pid, &u, &g, &ru, &rg) != 0))
+	{
+		u = g = 0;
+		ru = rg = -1;
+	}
+	*uid = u;
+	*gid = g;
+	*ruid = ru != -1 ? ru : u;
+	*rgid = rg != -1 ? rg : g;
+}
+
 static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
 {
 	char path[56];
@@ -474,7 +504,7 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
 	char *statptr;
 	const char* elem;
 	struct kinfo_proc_chain* kinfo;
-	static int uid = -1, gid = -1;
+	int uid, gid, ruid, rgid;
 
 	__simple_sprintf(path, "/proc/%s/stat", name);
 
@@ -568,18 +598,15 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
 		kinfo->kinfo.kp_proc.p_starttime.tv_usec = start_usec;
 	}
 
-	// In the container, everything is owned by us
-	if (uid == -1 || gid == -1)
-	{
-		uid = sys_geteuid();
-		gid = sys_getegid();
-	}
+	darling_proc_owner(kinfo->kinfo.kp_proc.p_pid, &uid, &gid, &ruid, &rgid);
 
-	kinfo->kinfo.kp_eproc.e_pcred.p_ruid = uid;
+	kinfo->kinfo.kp_eproc.e_pcred.p_ruid = ruid;
 	kinfo->kinfo.kp_eproc.e_pcred.p_svuid = uid;
-	kinfo->kinfo.kp_eproc.e_pcred.p_rgid = gid;
+	kinfo->kinfo.kp_eproc.e_pcred.p_rgid = rgid;
 	kinfo->kinfo.kp_eproc.e_pcred.p_svgid = gid;
 	kinfo->kinfo.kp_eproc.e_ucred.cr_uid = uid;
+	kinfo->kinfo.kp_eproc.e_ucred.cr_ngroups = 1;
+	kinfo->kinfo.kp_eproc.e_ucred.cr_groups[0] = gid;
 
 	switch (what)
 	{
