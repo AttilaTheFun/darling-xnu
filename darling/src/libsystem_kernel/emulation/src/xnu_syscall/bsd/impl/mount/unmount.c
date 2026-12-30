@@ -152,12 +152,13 @@ long sys_unmount(const char* path, int flags)
 		return ret;
 
 #ifndef VARIANT_DYLD
-	unsigned int owner;
+	unsigned int owner, user = (unsigned int) sys_geteuid();
 
-	// a FUSE volume can still be unmounted by the user who mounted it, as on macOS a user can unmount the volumes
-	// they mounted
+	// A FUSE volume can still be unmounted by the user who mounted it, as on macOS a user can unmount the volumes they
+	// mounted. Linux and its fusermount know only Linux' user. Where that isn't the guest's user as well (one Linux user for
+	// all the guest's), it doesn't say which of them mounted the volume, and only the guest's root may.
 	if (strncmp(fstype, "fuse", 4) != 0 || !mount_options_fuse_user_id(options, &owner)
-		|| owner != (unsigned int) LINUX_SYSCALL(__NR_getuid))
+		|| owner != (unsigned int) LINUX_SYSCALL(__NR_getuid) || (user != 0 && user != owner))
 		return -EPERM;
 
 	ret = unmount_with_fusermount(vc.path, (flags & BSD_MNT_FORCE) != 0);
