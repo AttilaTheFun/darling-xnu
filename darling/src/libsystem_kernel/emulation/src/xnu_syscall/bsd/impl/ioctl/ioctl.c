@@ -10,6 +10,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/ioctl/termios.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/ioctl/socket.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/disk/disk_device.h>
 
 #define IOCTL_STEP(x) { int state, retval; state = (x); \
 	if (state == IOCTL_HANDLED) return retval; }
@@ -18,6 +19,7 @@
 long sys_ioctl(int fd, int cmd, void* arg)
 {
 	IOCTL_STEP(bpf_device_ioctl(fd, cmd, arg, &retval));
+	IOCTL_STEP(disk_device_ioctl(fd, cmd, arg, &retval));
 	IOCTL_STEP(handle_filio(fd, cmd, arg, &retval));
 	IOCTL_STEP(handle_socket(fd, cmd, arg, &retval));
 	IOCTL_STEP(handle_termios(fd, cmd, arg, &retval));

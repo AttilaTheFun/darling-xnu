@@ -71,6 +71,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/mman/msync.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/mount/fmount.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/mount/mount.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/mount/unmount.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/accept.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/bind.h>
@@ -359,6 +360,7 @@ void* __bsd_syscall_table[BSD_SYSCALL_TABLE_SIZE] = {
 	[158] = sys_fstatfs,
 	[159] = sys_unmount,
 	[165] = sys_x86sim_quotactl, // x86Sim Align 1
+	[167] = sys_mount,
 	[169] = sys_csops,
 	[170] = sys_csops_audittoken,
 	[173] = sys_waitid,
@@ -487,6 +489,7 @@ void* __bsd_syscall_table[BSD_SYSCALL_TABLE_SIZE] = {
 	[374] = sys_kevent_qos,
 	[375] = sys_kevent_id,
 	[381] = sys___mac_syscall,
+	[424] = sys_mac_mount,
 	[479] = sys_openbyid_np, // x86Sim
 	[480] = sys_recvmsg_x, // x86Sim
 	[481] = sys_sendmsg_x, // x86Sim

@@ -81,7 +81,7 @@ static long open_plainly(long at, const char* path, unsigned long long flags)
 
 struct table { char* text; size_t length, capacity; };
 
-struct mount_line { unsigned long long id, parent; char* on; char* options; int shared; char* type; char* source; };
+struct mount_line { unsigned long long id, parent; char* device; char* on; char* options; int shared; char* type; char* source; };
 
 static void table_free(struct table* table)
 {
@@ -177,7 +177,7 @@ static int table_next(char** at, struct mount_line* mount)
 
 	mount->id = __simple_atoi(field(&line), &after);
 	mount->parent = __simple_atoi(field(&line), &after);
-	field(&line); // the device
+	mount->device = field(&line);
 	field(&line); // the root of the mount in its file system
 	mount->on = unescape(field(&line));
 	mount->options = field(&line);
@@ -568,4 +568,43 @@ long null_view_unmount(const char* on, int force, unsigned int user)
 	shut(parent);
 	views_unlock(lock);
 	return ret;
+}
+
+// whether something is mounted in a view here: <view>/d/<app>
+static int is_in_view(char* on)
+{
+	int inside = 0;
+	for (char* p = on; *p && !inside; p++)
+		if (strncmp(p, "/d/", 3) == 0)
+		{
+			*p = 0;
+			inside = folder_of_views(on) != 0;
+			*p = '/';
+		}
+	return inside;
+}
+
+int null_view_shows(const char* volume)
+{
+	struct mount_line mount;
+	char device[32] = "";
+	int shown = 0;
+
+	for (int pass = 0; pass < 2 && !shown; pass++)
+	{
+		struct table table = { 0 };
+		char* at;
+		if (table_read(&table) < 0)
+			return 0;
+		at = table.text;
+		while (table_next(&at, &mount))
+		{
+			if (pass == 0 && strcmp(mount.on, volume) == 0 && strlen(mount.device) < sizeof(device))
+				memcpy(device, mount.device, strlen(mount.device) + 1); // (the last one is on top)
+			else if (pass == 1 && strcmp(mount.device, device) == 0 && is_in_view(mount.on))
+				shown = 1;
+		}
+		table_free(&table);
+	}
+	return shown;
 }

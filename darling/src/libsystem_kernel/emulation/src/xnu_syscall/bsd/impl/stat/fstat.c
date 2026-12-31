@@ -7,6 +7,7 @@
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/disk/disk_device.h>
 
 // An open /dev/bpfN is a packet socket underneath; report the character
 // device it stands for.
@@ -37,6 +38,7 @@ long sys_fstat(int fd, struct stat* stat)
 		return errno_linux_to_bsd(ret);
 
 	bpf_fstat_fixup(fd, &lstat);
+	disk_device_stat_fd(fd, &lstat);
 	stat_unique_file_id(fd, "", LINUX_AT_EMPTY_PATH, &lstat);
 	stat_linux_to_bsd(&lstat, stat);
 
@@ -58,6 +60,7 @@ long sys_fstat64(int fd, darling_stat64_t* stat)
 		return errno_linux_to_bsd(ret);
 
 	bpf_fstat_fixup(fd, &lstat);
+	disk_device_stat_fd(fd, &lstat);
 	stat_unique_file_id(fd, "", LINUX_AT_EMPTY_PATH, &lstat);
 	stat_linux_to_bsd64(&lstat, stat);
 	stat_set_flags64(stat, x86sim_bsdflags_get_fd(fd)); // x86Sim: chflags flags

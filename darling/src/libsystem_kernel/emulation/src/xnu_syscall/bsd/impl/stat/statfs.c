@@ -9,6 +9,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/common/simple.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/disk/disk_volume.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/mount/null_view.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
@@ -221,6 +222,14 @@ void statfs_fill_null_view(const char* on, const char* from, unsigned int owner,
 		buf->f_fsid = (unsigned int) st.st_dev;
 }
 
+// The volume of an attached disk image (disk_volume.h)
+void statfs_fill_disk_volume(unsigned int flags, unsigned int owner, struct bsd_statfs64* buf)
+{
+	strlcpy(buf->f_fstypename, "hfs", sizeof(buf->f_fstypename));
+	buf->f_flags = flags;
+	buf->f_owner = owner;
+}
+
 // Fills mount point, fs type and source of the mount holding linux_path (a Linux path).
 void statfs_fill_mount_info(const char* linux_path, unsigned long long dev, struct bsd_statfs64* buf)
 {
@@ -230,7 +239,8 @@ void statfs_fill_mount_info(const char* linux_path, unsigned long long dev, stru
 	int max_len = -1;
 	int fd;
 	struct null_view view;
-	int in_view = 0;
+	int in_view = 0, in_volume = 0;
+	unsigned int volume_flags, volume_owner;
 
 	buf->f_mntonname[0] = 0;
 	buf->f_fstypename[0] = 0;
@@ -279,6 +289,7 @@ void statfs_fill_mount_info(const char* linux_path, unsigned long long dev, stru
 		statfs_mac_fstypename(buf->f_fstypename, sizeof(buf->f_fstypename)); // x86Sim
 		strlcpy(buf->f_mntfromname, mntfrom, sizeof(buf->f_mntfromname));
 		statfs_short_mntfrom(buf->f_mntfromname, sizeof(buf->f_mntfromname)); // x86Sim
+		in_volume = disk_volume_is(fstype, &volume_flags, &volume_owner);
 	}
 
 	close_internal(fd);
@@ -288,6 +299,9 @@ void statfs_fill_mount_info(const char* linux_path, unsigned long long dev, stru
 		statfs_fill_null_view(view.on, view.from, view.owner, buf);
 		return;
 	}
+
+	if (in_volume)
+		statfs_fill_disk_volume(volume_flags, volume_owner, buf);
 
 	// x86Sim: linux_path is on a file system the mount point is not (unmounted btrfs subvolume).
 	if (dev != 0 && max_len >= 0)
