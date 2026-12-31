@@ -38,10 +38,51 @@ unsigned int sig_masks[32];
 
 static int sigflags_reported(int linux_signum);
 
+// Whether a kqueue wants to know of SIGCHLD (__darling_sigexc_tap_child())
+static volatile bool child_tapped;
+
+// Gives Linux what the application asked for (see sys_sigaction()), for the signals that sigexc_handler doesn't take
+static long set_linux_action(int linux_signum, bsd_sig_handler* action, int flags, unsigned int mask, struct linux_sigaction* old)
+{
+	struct linux_sigaction sa;
+	bool has_handler = action != XNU_SIG_DFL && action != XNU_SIG_IGN && action != XNU_SIG_ERR;
+
+	if (linux_signum == LINUX_SIGCHLD && child_tapped && !has_handler)
+	{
+		// (nothing of the application's runs: its system calls go on)
+		flags = (flags & BSD_SA_NOCLDSTOP) | BSD_SA_RESTART | (action == XNU_SIG_IGN ? BSD_SA_NOCLDWAIT : flags & BSD_SA_NOCLDWAIT);
+		has_handler = true;
+	}
+	sa.sa_sigaction = has_handler ? &handler_linux_to_bsd_wrapper : (linux_sig_handler*) action;
+	sigset_bsd_to_linux(&mask, &sa.sa_mask);
+	sa.sa_flags = sigflags_bsd_to_linux(flags) | LINUX_SA_RESTORER;
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__arm64__)
+	sa.sa_flags |= LINUX_SA_ONSTACK; // red zone: always the alternate stack
+#endif
+	sa.sa_restorer = sig_restorer;
+	return LINUX_SYSCALL(__NR_rt_sigaction, linux_signum, &sa, old, sizeof(sa.sa_mask));
+}
+
+// For libkqueue, before it watches SIGCHLD: from now on the taps hear of it whatever the application does with it, also
+// nothing. Linux drops a signal that has no handler at the first thread that doesn't block it.
+__attribute__((visibility("default")))
+void __darling_sigexc_tap_child(void)
+{
+	child_tapped = true;
+	set_linux_action(LINUX_SIGCHLD, sig_handlers[LINUX_SIGCHLD], sig_flags[LINUX_SIGCHLD], sig_masks[LINUX_SIGCHLD], NULL);
+}
+
+__attribute__((visibility("default")))
+int __darling_sigexc_child_has_handler(void)
+{
+	bsd_sig_handler* action = sig_handlers[LINUX_SIGCHLD];
+	return action != XNU_SIG_DFL && action != XNU_SIG_IGN && action != XNU_SIG_ERR;
+}
+
 long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sigaction* osa)
 {
 	int ret, linux_signum;
-	struct linux_sigaction sa, olsa;
+	struct linux_sigaction olsa;
 
 	linux_signum = signum_bsd_to_linux(signum);
 	if (linux_signum == 0)
@@ -65,24 +106,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 			|| linux_signum == LINUX_SIGTTIN))
 	{
 		sa_tramp = nsa->sa_tramp;
-		if (nsa->sa_sigaction != XNU_SIG_DFL && nsa->sa_sigaction != XNU_SIG_IGN
-				&& nsa->sa_sigaction != XNU_SIG_ERR)
-		{
-			sa.sa_sigaction = &handler_linux_to_bsd_wrapper;
-		}
-		else
-			sa.sa_sigaction = (linux_sig_handler*) nsa->sa_sigaction;
-
-		sigset_bsd_to_linux(&nsa->sa_mask, &sa.sa_mask);
-		sa.sa_flags = sigflags_bsd_to_linux(nsa->sa_flags) | LINUX_SA_RESTORER;
-#if defined(__x86_64__) || defined(__aarch64__) || defined(__arm64__)
-		sa.sa_flags |= LINUX_SA_ONSTACK; // red zone: always the alternate stack
-#endif
-		sa.sa_restorer = sig_restorer;
-
-		ret = LINUX_SYSCALL(__NR_rt_sigaction, linux_signum,
-			(nsa != NULL) ? &sa : NULL, &olsa,
-			sizeof(sa.sa_mask));
+		ret = set_linux_action(linux_signum, nsa->sa_sigaction, nsa->sa_flags, nsa->sa_mask, &olsa);
 
 		if (ret < 0)
 			return errno_linux_to_bsd(ret);
@@ -208,6 +232,15 @@ static void handler_linux_to_bsd_wrapper_inner(int linux_signum, struct linux_si
 	if (ctxt != NULL)
 		sigexc_unpark_abandoned_altstack((struct linux_ucontext*) ctxt);
 	sigexc_interrupt_enter();
+	if (linux_signum == LINUX_SIGCHLD)
+	{
+		sigexc_run_taps(SIGCHLD);
+		if (sig_handlers[linux_signum] == XNU_SIG_DFL || sig_handlers[linux_signum] == XNU_SIG_IGN)
+		{
+			dserver_rpc_interrupt_exit();
+			return;
+		}
+	}
 	// the mask the kernel applied for the application's handler
 	linux_sigset_t mask;
 	LINUX_SYSCALL(__NR_rt_sigprocmask, 0 /* LINUX_SIG_BLOCK */, NULL, &mask, sizeof(mask));

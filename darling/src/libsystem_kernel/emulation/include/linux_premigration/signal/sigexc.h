@@ -54,6 +54,9 @@ void sigexc_exec_failed(const struct sigexc_exec_state* state);
 int sigexc_kqueue_watch(int linux_signum, int fd);
 void sigexc_kqueue_unwatch(int linux_signum, int fd);
 
+// Tells the taps (__darling_sigexc_add_tap()) of a signal. For handlers other than sigexc_handler.
+void sigexc_run_taps(int bsd_signum);
+
 // How many guest signal handlers the calling thread has run so far. A blocking Linux syscall that
 // returns EINTR was interrupted by a signal the guest sees only if this changed over the call; other
 // interruptions (signals that are ignored or dropped, darlingserver's own) are not visible to the guest.
