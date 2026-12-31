@@ -27,11 +27,7 @@ long sys_fstat(int fd, struct stat* stat)
 	int ret;
 	struct linux_stat lstat;
 
-#ifdef __NR_fstat64
-	ret = LINUX_SYSCALL(__NR_fstat64, fd, &lstat);
-#else
-	ret = LINUX_SYSCALL(__NR_fstat, fd, &lstat);
-#endif
+	ret = linux_stat_at(fd, "", LINUX_AT_EMPTY_PATH, &lstat);
 
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
@@ -48,11 +44,7 @@ long sys_fstat64(int fd, darling_stat64_t* stat)
 	int ret;
 	struct linux_stat lstat;
 
-#ifdef __NR_fstat64
-	ret = LINUX_SYSCALL(__NR_fstat64, fd, &lstat);
-#else
-	ret = LINUX_SYSCALL(__NR_fstat, fd, &lstat);
-#endif
+	ret = linux_stat_at(fd, "", LINUX_AT_EMPTY_PATH, &lstat);
 
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
@@ -60,7 +52,8 @@ long sys_fstat64(int fd, darling_stat64_t* stat)
 	bpf_fstat_fixup(fd, &lstat);
 	stat_unique_file_id(fd, "", LINUX_AT_EMPTY_PATH, &lstat);
 	stat_linux_to_bsd64(&lstat, stat);
-	stat_set_flags64(stat, x86sim_bsdflags_get_fd(fd)); // x86Sim: chflags flags
+	struct x86sim_bsdflags kept = x86sim_bsdflags_kept_fd(fd); // x86Sim: chflags flags
+	stat_set_bsdflags64(stat, &kept);
 
 	return 0;
 }

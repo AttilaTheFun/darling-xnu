@@ -2,6 +2,7 @@
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/conversion/time/utimes.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/other/mach/lkm.h>
@@ -32,6 +33,8 @@ long sys_utimes(const char* path, struct bsd_timeval* tv)
 	ret = LINUX_SYSCALL(__NR_utimensat, LINUX_AT_FDCWD, vc.path, tv ? times : 0, 0);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
+	else if (tv)
+		stat_birth_follows(vc.path, 0, times[1].tv_sec, times[1].tv_nsec);
 
 	return ret;
 }

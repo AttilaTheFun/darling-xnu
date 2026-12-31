@@ -40,6 +40,10 @@ struct linux_stat {
 	unsigned long   st_ctime_nsec;
 
 	unsigned long long      st_ino;
+
+	// (not Linux' own: linux_stat_at's)
+	long long birth_seconds;
+	unsigned int birth_nanoseconds;
 };
 
 #elif defined(__aarch64__) || defined(__arm64__)
@@ -81,6 +85,10 @@ struct linux_stat {
 	__kernel_ulong_t  st_ctime_nsec;   /* 112 */
 	unsigned int      __unused4;       /* 120 */
 	unsigned int      __unused5;       /* 124 */
+
+	// (not Linux' own: linux_stat_at's)
+	long long birth_seconds;
+	unsigned int birth_nanoseconds;
 };
 
 #else
@@ -116,9 +124,23 @@ struct linux_stat {
 	__kernel_ulong_t        st_ctime;
 	__kernel_ulong_t        st_ctime_nsec;
 	__kernel_long_t         __unused_var[3];
+
+	// (not Linux' own: linux_stat_at's)
+	long long birth_seconds;
+	unsigned int birth_nanoseconds;
 };
 
 #endif
+
+// newfstatat (a descriptor: an empty path with LINUX_AT_EMPTY_PATH), and in the same call when the file was made, which struct
+// stat has no place for: a Mac tells it (st_birthtimespec, ATTR_CMN_CRTIME), and it stays the same whatever is done to the file.
+// Where Linux' file system doesn't know it (/proc), the earlier of the last change and the last change of its attributes.
+long linux_stat_at(int dfd, const char* path, int linux_flags, struct linux_stat* lstat);
+
+// A file's modification time was set to this: one before its birth makes it that much older, as on a Mac. By its Linux path.
+void stat_birth_follows(const char* lpath, int nofollow, long long seconds, long nanoseconds);
+// Gives a file (a descriptor's) the birth time of another one, as a Mac's clones have it.
+void stat_birth_copy(int from, int to);
 
 // The file ID a Mac reports for a regular file (st_ino, ATTR_CMN_FILEID): APFS never gives a file ID out twice, but ext4
 // gives a removed file's inode number to the next file it makes. A program that tells files apart by (st_dev, st_ino) then
@@ -203,8 +225,9 @@ struct linux_statfs64
 
 void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat);
 void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat);
-// x86Sim: st_flags (chflags flags, xnu_syscall/bsd/helper/misc/bsdflags.h)
-void stat_set_flags64(darling_stat64_t* stat, unsigned int flags);
+// x86Sim: st_flags (chflags flags) and a birth time that was set, both from xnu_syscall/bsd/helper/misc/bsdflags.h
+struct x86sim_bsdflags;
+void stat_set_bsdflags64(darling_stat64_t* stat, const struct x86sim_bsdflags* kept);
 void statfs_linux_to_bsd64(const struct linux_statfs64* lstat, struct bsd_statfs64* stat);
 void statfs_bsd64_to_bsd(const struct bsd_statfs64* wide, struct bsd_statfs* stat);
 

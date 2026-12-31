@@ -12,10 +12,129 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getegid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
+
+// Linux' struct statx, the same on every architecture
+struct linux_statx_time { long long seconds; unsigned int nanoseconds; int unused; };
+struct linux_statx
+{
+	unsigned int mask, blksize;
+	unsigned long long attributes;
+	unsigned int nlink, uid, gid;
+	unsigned short mode, unused;
+	unsigned long long ino, size, blocks, attributes_mask;
+	struct linux_statx_time atime, btime, ctime, mtime;
+	unsigned int rdev_major, rdev_minor, dev_major, dev_minor;
+	unsigned long long more[14];
+};
+_Static_assert(sizeof(struct linux_statx) == 256, "struct statx");
+enum { STATX_BASIC_STATS = 0x7ff, STATX_BTIME = 0x800 };
+
+// (as Linux' newfstatat writes a device's number)
+static unsigned long long encoded_device(unsigned int major, unsigned int minor)
+{
+	return (minor & 0xff) | (major << 8) | ((unsigned long long) (minor & ~0xffu) << 12);
+}
+
+long linux_stat_at(int dfd, const char* path, int linux_flags, struct linux_stat* lstat)
+{
+	struct linux_statx about;
+	long ret = LINUX_SYSCALL(__NR_statx, dfd, path, linux_flags, STATX_BASIC_STATS | STATX_BTIME, &about);
+	if (ret < 0)
+		return ret;
+	__builtin_memset(lstat, 0, sizeof(*lstat));
+	lstat->st_dev = encoded_device(about.dev_major, about.dev_minor);
+	lstat->st_ino = about.ino;
+	lstat->st_mode = about.mode;
+	lstat->st_nlink = about.nlink;
+	lstat->st_uid = about.uid;
+	lstat->st_gid = about.gid;
+	lstat->st_rdev = encoded_device(about.rdev_major, about.rdev_minor);
+	lstat->st_size = about.size;
+	lstat->st_blksize = about.blksize;
+	lstat->st_blocks = about.blocks;
+	lstat->st_atime = about.atime.seconds;
+	lstat->st_atime_nsec = about.atime.nanoseconds;
+	lstat->st_mtime = about.mtime.seconds;
+	lstat->st_mtime_nsec = about.mtime.nanoseconds;
+	lstat->st_ctime = about.ctime.seconds;
+	lstat->st_ctime_nsec = about.ctime.nanoseconds;
+	const struct linux_statx_time* birth = &about.btime;
+	if (!(about.mask & STATX_BTIME))
+		birth = about.mtime.seconds < about.ctime.seconds || (about.mtime.seconds == about.ctime.seconds && about.mtime.nanoseconds < about.ctime.nanoseconds) ? &about.mtime : &about.ctime;
+	lstat->birth_seconds = birth->seconds;
+	lstat->birth_nanoseconds = birth->nanoseconds;
+	return 0;
+}
+
+#ifndef LINUX_O_PATH
+#	define LINUX_O_PATH 010000000
+#endif
+
+static long store(const char* lpath, int nofollow, const void* value, unsigned long size)
+{
+	if (size == 0)
+		return LINUX_SYSCALL(nofollow ? __NR_lremovexattr : __NR_removexattr, lpath, X86SIM_BSDFLAGS_XATTR);
+	return LINUX_SYSCALL(nofollow ? __NR_lsetxattr : __NR_setxattr, lpath, X86SIM_BSDFLAGS_XATTR, value, size, 0);
+}
+
+long x86sim_bsdflags_store(const char* lpath, int nofollow, const void* value, unsigned long size)
+{
+	long ret = store(lpath, nofollow, value, size);
+	if (ret != -13 /* EACCES */)
+		return ret;
+	// (for Linux an attribute is written as the file is. Its owner may on a Mac, so for its owner it is written as root: to the very
+	// file that was found to be theirs, by its descriptor. Calls about files are made as the user, applehost's bsd())
+	int file = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, lpath, LINUX_O_PATH | LINUX_O_CLOEXEC | (nofollow ? LINUX_O_NOFOLLOW : 0), 0);
+	if (file < 0)
+		return ret;
+	struct linux_stat about;
+	char path[32];
+	long user = LINUX_SYSCALL(__NR_setfsuid, -1); // (this one changes nothing and says who it is)
+	if (user != 0 && linux_stat_at(file, "", LINUX_AT_EMPTY_PATH, &about) == 0 && about.st_uid == user)
+	{
+		LINUX_SYSCALL(__NR_setfsuid, 0);
+		ret = store(x86sim_fd_path(file, path), 0, value, size);
+		LINUX_SYSCALL(__NR_setfsuid, user);
+	}
+	LINUX_SYSCALL(__NR_close, file);
+	return ret;
+}
+
+void stat_birth_follows(const char* lpath, int nofollow, long long seconds, long nanoseconds)
+{
+	struct x86sim_bsdflags kept = x86sim_bsdflags_kept(lpath, nofollow);
+	if (!kept.has_birth)
+	{
+		struct linux_stat file;
+		if (linux_stat_at(LINUX_AT_FDCWD, lpath, nofollow ? LINUX_AT_SYMLINK_NOFOLLOW : 0, &file) < 0)
+			return;
+		kept.birth_seconds = file.birth_seconds;
+		kept.birth_nanoseconds = file.birth_nanoseconds;
+	}
+	if (seconds < kept.birth_seconds || (seconds == kept.birth_seconds && nanoseconds < (long) kept.birth_nanoseconds))
+		x86sim_birth_set(lpath, nofollow, seconds, nanoseconds);
+}
+
+void stat_birth_copy(int from, int to)
+{
+	char of[32], path[32];
+	struct x86sim_bsdflags kept = x86sim_bsdflags_kept(x86sim_fd_path(from, of), 0);
+	struct linux_stat file;
+	if (!kept.has_birth)
+	{
+		if (linux_stat_at(from, "", LINUX_AT_EMPTY_PATH, &file) < 0)
+			return;
+		kept.birth_seconds = file.birth_seconds;
+		kept.birth_nanoseconds = file.birth_nanoseconds;
+	}
+	x86sim_birth_set(x86sim_fd_path(to, path), 0, kept.birth_seconds, kept.birth_nanoseconds);
+}
 
 #define AT_HANDLE_FID 0x200 // Linux 6.5; 6.6 for an overlay (before: no handle, and the inode's number as it is)
 enum { FILEID_INO32_GEN = 1, OVL_FILEID_V1 = 0xf8 };
@@ -113,12 +232,8 @@ void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat)
 	stat->st_mtimespec.tv_nsec = lstat->st_mtime_nsec;
 	stat->st_ctimespec.tv_sec = lstat->st_ctime;
 	stat->st_ctimespec.tv_nsec = lstat->st_ctime_nsec;
-	// x86Sim: was left uninitialized (stack garbage in getattrlist's ATTR_CMN_CRTIME/ADDEDTIME); Linux
-	// stat has no birth time, so use the earlier of mtime and ctime
-	if (lstat->st_mtime < lstat->st_ctime || (lstat->st_mtime == lstat->st_ctime && lstat->st_mtime_nsec < lstat->st_ctime_nsec))
-		stat->st_birthtimespec = stat->st_mtimespec;
-	else
-		stat->st_birthtimespec = stat->st_ctimespec;
+	stat->st_birthtimespec.tv_sec = lstat->birth_seconds;
+	stat->st_birthtimespec.tv_nsec = lstat->birth_nanoseconds;
 	stat->st_flags = 0;
 }
 
@@ -157,9 +272,13 @@ void statfs_linux_to_bsd64(const struct linux_statfs64* lstat, struct bsd_statfs
 }
 
 // x86Sim: see common.h
-void stat_set_flags64(darling_stat64_t* stat, unsigned int flags)
+void stat_set_bsdflags64(darling_stat64_t* stat, const struct x86sim_bsdflags* kept)
 {
-	stat->st_flags = flags;
+	stat->st_flags = kept->flags;
+	if (!kept->has_birth)
+		return;
+	stat->st_birthtimespec.tv_sec = kept->birth_seconds;
+	stat->st_birthtimespec.tv_nsec = kept->birth_nanoseconds;
 }
 
 // A count that doesn't fit the legacy structure's 32-bit long fields.

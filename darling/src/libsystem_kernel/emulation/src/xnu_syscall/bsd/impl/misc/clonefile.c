@@ -19,6 +19,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/openat.h>
+#include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/mkdirat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/time/futimes.h>
@@ -198,6 +199,8 @@ static long clone_directory(int src_dir, const struct stat* st, int dest_parent,
 		ret = sys_fchmod(dest, st->st_mode & 07777);
 	if (ret == 0)
 		ret = set_times(dest, st);
+	if (ret == 0)
+		stat_birth_copy(src_dir, dest);
 	sys_close_nocancel(dest);
 	if (ret < 0)
 		remove_tree(dest_parent, dest_name);
@@ -426,6 +429,7 @@ long sys_fclonefileat(int src_fd, int dest_fd, const char* dest_path, uint32_t f
         ret = times_ret;
         goto out_close;
     }
+    stat_birth_copy(src_fd, real_dest_fd);
 
 out_close:
     {
