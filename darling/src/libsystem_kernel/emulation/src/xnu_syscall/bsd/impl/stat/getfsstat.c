@@ -2,6 +2,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/getfsstat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/disk/disk_volume.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/mount/mount_holders.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/mount/null_view.h>
 
 #include <stddef.h>
@@ -132,7 +133,7 @@ long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
 		struct linux_statfs64 lbuf;
 		const int is_view = getfsstat_view(line, view, sizeof(view), &view_owner, view_from);
 
-		if (is_view < 0)
+		if (is_view < 0 || strncmp(line, MOUNT_COVER " ", sizeof(MOUNT_COVER)) == 0)
 			continue;
 		if (buf != NULL)
 		{

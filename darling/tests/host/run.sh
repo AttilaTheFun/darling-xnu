@@ -21,7 +21,7 @@ if [ $# -gt 0 ] && git -C "$xnu" rev-parse -q --verify "$1^{commit}" >/dev/null 
 	rev=$1
 	shift
 fi
-tests=${*:-proc-stat rlimit symlinkat waitid iflist2 null-view unmount}
+tests=${*:-proc-stat rlimit symlinkat waitid iflist2 null-view mount-holders unmount}
 
 out=${XNU_HOST_TEST_DIR:-${TMPDIR:-/tmp}/xnu-host-tests}/${rev:-worktree}
 rm -rf "$out"
@@ -100,7 +100,7 @@ build_iflist2() {
 		"$out/shim.o"
 }
 
-# (null-view needs root, and skips itself without)
+# (null-view and mount-holders need root, and skip themselves without)
 build_null_view() {
 	$CC -g -O1 -w -c "$here/null-view.c" -o "$out/null-view-test.o" &&
 	darling_cc "$out/null_view.o" "$src/xnu_syscall/bsd/helper/mount/null_view.c" &&
@@ -108,11 +108,18 @@ build_null_view() {
 	$CC -pthread -o "$out/null-view" "$out/null-view-test.o" "$out/null_view.o" "$out/fmount.o" "$out/errno.o" "$out/shim.o"
 }
 
+build_mount_holders() {
+	$CC -g -O1 -w -c "$here/mount-holders.c" -o "$out/mount-holders-test.o" &&
+	darling_cc "$out/mount_holders.o" "$src/xnu_syscall/bsd/helper/mount/mount_holders.c" &&
+	$CC -o "$out/mount-holders" "$out/mount-holders-test.o" "$out/mount_holders.o" "$out/errno.o" "$out/shim.o"
+}
+
 build_unmount() {
 	$CC -g -O1 -w -c "$here/unmount.c" -o "$out/unmount-test.o" &&
 	darling_cc "$out/unmount.o" "$src/xnu_syscall/bsd/impl/mount/unmount.c" &&
+	darling_cc "$out/mount_holders.o" "$src/xnu_syscall/bsd/helper/mount/mount_holders.c" &&
 	darling_cc "$out/mount_options.o" "$src/xnu_syscall/bsd/helper/stat/mount_options.c" &&
-	$CC -Wl,--wrap=linux_syscall -o "$out/unmount" "$out/unmount-test.o" "$out/unmount.o" "$out/mount_options.o" "$out/errno.o" "$out/shim.o"
+	$CC -Wl,--wrap=linux_syscall -o "$out/unmount" "$out/unmount-test.o" "$out/unmount.o" "$out/mount_holders.o" "$out/mount_options.o" "$out/errno.o" "$out/shim.o"
 }
 
 $CC -g -O1 -c "$here/shim.c" -o "$out/shim.o" || exit 2

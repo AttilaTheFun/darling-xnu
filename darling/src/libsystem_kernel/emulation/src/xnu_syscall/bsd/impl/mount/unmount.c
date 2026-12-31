@@ -11,6 +11,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/disk/disk_volume.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/mount/mount_holders.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/mount/null_view.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/mount_options.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/mount_table.h>
@@ -125,8 +126,9 @@ static int unmount_is_disk(const char* host_path, unsigned int* owner)
 }
 
 // Linux calls a volume busy while another program's call on it is under way, if only a stat; XNU waits for such a call, and
-// calls it busy for an open file or somebody's working directory. Linux doesn't say which of them it is: what still holds it
-// after half a second is the second.
+// calls it busy for an open file or somebody's working directory. Most such calls end within a moment. Where more keep coming,
+// or the machine is so busy that they don't end, it is looked up who holds the volume (mount_holders.h); where that can't be
+// told, what holds it after half a second is taken for an open file.
 static long unmount_when_unused(const char* host_path, int flags)
 {
 	for (int waited = 0;; waited++)
@@ -134,6 +136,12 @@ static long unmount_when_unused(const char* host_path, int flags)
 		long ret = LINUX_SYSCALL(__NR_umount2, host_path, flags);
 		if (ret != -LINUX_EBUSY || waited == 500)
 			return ret;
+		if (waited == 3)
+		{
+			ret = mount_take_off(host_path);
+			if (ret == 0 || ret == -LINUX_EBUSY)
+				return ret;
+		}
 		struct timespec pause = { 0, 1000 * 1000 };
 		LINUX_SYSCALL(__NR_nanosleep, &pause, NULL);
 	}
