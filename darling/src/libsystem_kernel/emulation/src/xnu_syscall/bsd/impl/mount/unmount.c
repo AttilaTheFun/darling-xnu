@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <sys/errno.h>
+#include <sys/time.h>
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/duct_errno.h>
@@ -123,6 +124,21 @@ static int unmount_is_disk(const char* host_path, unsigned int* owner)
 	return mount_table_mount_at(host_path, fstype, sizeof(fstype), options, sizeof(options)) == 0 && disk_volume_is(fstype, &flags, owner);
 }
 
+// Linux calls a volume busy while another program's call on it is under way, if only a stat; XNU waits for such a call, and
+// calls it busy for an open file or somebody's working directory. Linux doesn't say which of them it is: what still holds it
+// after half a second is the second.
+static long unmount_when_unused(const char* host_path, int flags)
+{
+	for (int waited = 0;; waited++)
+	{
+		long ret = LINUX_SYSCALL(__NR_umount2, host_path, flags);
+		if (ret != -LINUX_EBUSY || waited == 500)
+			return ret;
+		struct timespec pause = { 0, 1000 * 1000 };
+		LINUX_SYSCALL(__NR_nanosleep, &pause, NULL);
+	}
+}
+
 long sys_unmount(const char* path, int flags)
 {
 	struct vchroot_expand_args vc;
@@ -154,7 +170,7 @@ long sys_unmount(const char* path, int flags)
 	const int disk = unmount_is_disk(vc.path, &owner);
 	if (disk && (user == 0 || user == owner) && !(flags & BSD_MNT_FORCE) && null_view_shows(vc.path))
 		return -EBUSY;
-	ret = user != 0 && !(disk && user == owner) ? -LINUX_EPERM : LINUX_SYSCALL(__NR_umount2, vc.path, (flags & BSD_MNT_FORCE) ? LINUX_MNT_DETACH : 0);
+	ret = user != 0 && !(disk && user == owner) ? -LINUX_EPERM : unmount_when_unused(vc.path, (flags & BSD_MNT_FORCE) ? LINUX_MNT_DETACH : 0);
 	if (ret == 0)
 		return 0;
 	if (ret != -LINUX_EPERM && ret != -LINUX_EACCES)
