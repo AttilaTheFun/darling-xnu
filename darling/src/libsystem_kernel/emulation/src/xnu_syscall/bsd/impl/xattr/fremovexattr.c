@@ -17,8 +17,5 @@ long sys_fremovexattr(int fd, const char* name, int options)
 
 	ret = LINUX_SYSCALL(__NR_fremovexattr, fd, linux_name);
 
-	if (ret < 0)
-		return errno_linux_xattr_to_bsd(ret);
-
-	return ret;
+	return xattr_removed(ret, fd, "", LINUX_AT_EMPTY_PATH);
 }

@@ -9,6 +9,8 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
+#include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 
@@ -40,6 +42,30 @@ static inline int errno_linux_xattr_to_bsd(int ret)
 	if (ret == -LINUX_ENODATA)
 		return -ENOATTR;
 	return errno_linux_to_bsd(ret);
+}
+
+// What removing an attribute that Linux answered with `ret` answers. Linux keeps "user." attributes on files and folders
+// only, and refuses (EPERM) to remove one from anything else, a symbolic link say, whoever asks. There is none on it, so
+// who may write to it hears that (ENOATTR), and who may not is refused, as on XNU: a link is its owner's to change.
+// (An open link's descriptor, O_PATH here, is EBADF to Linux; one that isn't open stays that.)
+static inline int xattr_removed(long ret, int dfd, const char* path, int at_flags)
+{
+#ifdef __NR_newfstatat
+	struct linux_stat st;
+
+	if ((ret == -LINUX_EPERM || (ret == -LINUX_EBADF && (at_flags & LINUX_AT_EMPTY_PATH))) && LINUX_SYSCALL(__NR_newfstatat, dfd, path, &st, at_flags) == 0 &&
+			(st.st_mode & 0170000) != 0100000 && (st.st_mode & 0170000) != 0040000)
+	{
+		// (whom Linux takes the caller for in calls about files; -1 changes nothing)
+		const unsigned int user = (unsigned int) LINUX_SYSCALL(__NR_setfsuid, -1);
+		const int link = (st.st_mode & 0170000) == 0120000;
+
+		if (user == 0 || (st.st_uid == user ? link || (st.st_mode & 0200) : !link && (st.st_mode & 0002)))
+			return -ENOATTR;
+		return -EACCES;
+	}
+#endif
+	return ret < 0 ? errno_linux_xattr_to_bsd(ret) : 0;
 }
 
 // Writes the host name for the Darwin attribute name `name` into `buf`,
