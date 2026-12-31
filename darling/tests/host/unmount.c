@@ -20,6 +20,8 @@ static int asked_linux, asked_fusermount, lazily;
 
 long sys_geteuid(void) { return guest_user; }
 long null_view_unmount(const char* on, int force, unsigned int user) { return 1; /* not a view */ }
+int null_view_shows(const char* on) { return 0; }
+_Bool disk_volume_is(const char* fstype, unsigned int* flags, unsigned int* owner) { return 0; }
 
 long mount_table_mount_at(const char* on, char* fstype, size_t fstype_size, char* out, size_t out_size)
 {

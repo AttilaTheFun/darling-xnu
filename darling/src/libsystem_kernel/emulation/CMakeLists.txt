@@ -119,6 +119,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/disk/disk_device.c
 	src/xnu_syscall/bsd/helper/disk/disk_volume.c
 
+	src/xnu_syscall/bsd/helper/mount/mount_holders.c
 	src/xnu_syscall/bsd/helper/mount/null_view.c
 	src/xnu_syscall/bsd/helper/stat/guest_mount.c
 	src/xnu_syscall/bsd/helper/stat/mount_options.c
