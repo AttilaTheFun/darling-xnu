@@ -42,7 +42,8 @@
 
 #include <darlingserver/rpc.h>
 extern int __darling_own_task_is_64_bit(int pid, bool* is_64_bit);
-extern int __darling_own_executable_path(int pid, char* buffer, uint64_t size, uint64_t* length);
+extern int __darling_program_open(int pid);
+extern int __darling_program_path(int pid, char* buffer, uint64_t size, uint64_t* length);
 // upstream's descriptor info (PROC_PIDLISTFDS, proc_pidfdinfo)
 extern void* malloc(__SIZE_TYPE__ size);
 extern void free(void* ptr);
@@ -432,15 +433,11 @@ static char fakeuuid[16];
  */
 uint32_t _proc_platform(int32_t pid)
 {
-	char path[1024];
-	uint64_t fullLength = 0;
 	uint32_t hdr[8], platform = 0;
 	long long slice = 0;
 	int fd;
 
-	if (__darling_own_executable_path(pid, path, sizeof(path), &fullLength) != 0)
-		return 0;
-	fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+	fd = __darling_program_open(pid);
 	if (fd < 0)
 		return 0;
 
@@ -491,15 +488,11 @@ out:
  */
 static int _proc_exe_uuid(int32_t pid, unsigned char uuid[16])
 {
-	char path[1024];
-	uint64_t fullLength = 0;
 	uint32_t hdr[8];
 	long long slice = 0;
 	int fd, ret = -1;
 
-	if (__darling_own_executable_path(pid, path, sizeof(path), &fullLength) != 0)
-		return -1;
-	fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+	fd = __darling_program_open(pid);
 	if (fd < 0)
 		return -1;
 
@@ -1848,7 +1841,7 @@ static long _proc_pidinfo_pathinfo(int32_t pid, void* buffer, int32_t bufsize)
 	struct vchroot_unexpand_args args;
 	uint64_t fullLength;
 
-	int rv = __darling_own_executable_path(pid, args.path, sizeof(args.path), &fullLength);
+	int rv = __darling_program_path(pid, args.path, sizeof(args.path), &fullLength);
 
 	if (rv < 0) 
 	{
