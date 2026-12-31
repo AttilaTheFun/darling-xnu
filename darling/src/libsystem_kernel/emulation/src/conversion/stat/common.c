@@ -45,6 +45,9 @@ static unsigned long long encoded_device(unsigned int major, unsigned int minor)
 long linux_stat_at(int dfd, const char* path, int linux_flags, struct linux_stat* lstat)
 {
 	struct linux_statx about;
+	// (with no path, Linux takes AT_FDCWD for the current folder; for fstat it is a bad descriptor like any below 0)
+	if (dfd < 0 && (linux_flags & LINUX_AT_EMPTY_PATH))
+		return -9; // EBADF
 	long ret = LINUX_SYSCALL(__NR_statx, dfd, path, linux_flags, STATX_BASIC_STATS | STATX_BTIME, &about);
 	if (ret < 0)
 		return ret;
