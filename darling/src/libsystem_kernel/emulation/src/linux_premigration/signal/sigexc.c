@@ -1044,6 +1044,16 @@ int __darling_sigexc_add_tap(void (*tap)(int bsd_signum))
 	return -1;
 }
 
+void sigexc_run_taps(int bsd_signum)
+{
+	for (int i = 0; i < SIGEXC_MAX_TAPS; i++)
+	{
+		void (*tap)(int) = sigexc_taps[i];
+		if (tap)
+			tap(bsd_signum);
+	}
+}
+
 static void sigexc_handler_inner(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
 {
 #if defined(__aarch64__) || defined(__arm64__)
@@ -1282,12 +1292,7 @@ static void sigexc_handler_inner(int linux_signum, struct linux_siginfo* info, s
 
 	linux_signum = signum_bsd_to_linux(bsd_signum);
 
-	for (int i = 0; i < SIGEXC_MAX_TAPS; i++)
-	{
-		void (*tap)(int) = sigexc_taps[i];
-		if (tap)
-			tap(bsd_signum);
-	}
+	sigexc_run_taps(bsd_signum);
 
 	if (sig_handlers[linux_signum] != SIG_IGN
 			&& !(sig_handlers[linux_signum] == SIG_DFL && default_action_ignores(bsd_signum)))
