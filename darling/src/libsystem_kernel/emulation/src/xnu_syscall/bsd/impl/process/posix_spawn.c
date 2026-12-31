@@ -275,6 +275,22 @@ static int spawn_move_fileport(int* fds, int count, int now, int number)
 	return 0;
 }
 
+// responsibility_spawnattrs_setdisclaim: whoever answers for this process doesn't for the one it starts, which answers for
+// itself (darlingserver keeps who does)
+static bool spawn_gives_up(const struct _posix_spawn_args_desc* desc)
+{
+	const struct xnu__posix_spawn_mac_policy_extensions* said = desc ? desc->mac_extensions : NULL;
+	if (said == NULL || desc->mac_extensions_size < sizeof(*said))
+		return false;
+	for (int i = 0; i < said->psmx_count; i++)
+	{
+		const struct { uint32_t version, size, give_up; }* what = said->psmx_extensions[i].data;
+		if (strcmp(said->psmx_extensions[i].policyname, "Quarantine") == 0 && what != NULL && said->psmx_extensions[i].datalen >= sizeof(*what))
+			return what->give_up != 0;
+	}
+	return false;
+}
+
 long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_desc* desc,
 		char** argvp, char** envp)
 {
@@ -334,6 +350,8 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
 		dserver_rpc_spawn_exec();
 
 no_fork:
+		if (spawn_gives_up(desc))
+			dserver_rpc_answer_for_itself();
 		if (desc && desc->attrp)
 		{
 			// x86Sim (RAM 2): the jetsam band launchd gave the job (process/memorystatus.c, for jetsam.py)
