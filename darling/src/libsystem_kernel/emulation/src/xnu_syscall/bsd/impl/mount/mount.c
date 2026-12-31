@@ -5,6 +5,7 @@
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/stat/common.h>
@@ -77,19 +78,19 @@ long sys_mount(const char* type, const char* path, int flags, const void* data)
 		return -ENOTBLK;
 	if (ret < 0)
 		return ret;
-	close_internal((int) ret);
+	const int blocks = (int) ret;
+	struct linux_stat owner; // (whose the image is, for whom root's daemon mounts it)
 	if (disk.path[sizeof("/dev/") - 1] != 'd')
-		return -ENOTBLK; // (the character device)
-	if (!(flags & BSD_MNT_RDONLY))
-		return -EROFS;
-
-	// (whose the image is, for whom root's daemon mounts it)
-	struct linux_stat owner;
-	ret = LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, disk.path, &owner, 0);
+		ret = -LINUX_ENOTBLK; // (the character device)
+	else if (!(flags & BSD_MNT_RDONLY))
+		ret = -LINUX_EROFS;
+	else
+		ret = LINUX_SYSCALL(__NR_fstat, blocks, &owner);
 	if (ret == 0)
 		// (it is the disk's owner who is said to have mounted it: "mounted by" in mount's list also when, as usual, root's
 		// disk arbitration daemon did it for them)
-		ret = disk_volume_mount(disk.path + sizeof("/dev/") - 1, on.path, (unsigned int) flags & ~BSD_MNT_NOFOLLOW, owner.st_uid, owner.st_gid);
+		ret = disk_volume_mount(disk.path + sizeof("/dev/") - 1, blocks, on.path, (unsigned int) flags & ~BSD_MNT_NOFOLLOW, owner.st_uid);
+	close_internal(blocks);
 	return ret < 0 ? errno_linux_to_bsd(ret) : 0;
 }
 

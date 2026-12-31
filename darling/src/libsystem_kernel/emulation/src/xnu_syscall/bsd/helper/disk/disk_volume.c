@@ -33,13 +33,13 @@ extern __SIZE_TYPE__ strlcat(char* dst, const char* src, __SIZE_TYPE__ size);
 #define LINUX_ENODEV 19
 #define LINUX_EINTR 4
 
-struct question { char disk[32]; uint32_t owner, group; };
+struct question { char disk[32]; }; // (for what it writes in its log)
 
-// Asks the program outside to serve this disk's volume on an open /dev/fuse: the connection, or a negative Linux errno
-static long volume_ask(int fuse, const struct question* question)
+// Asks the program outside to serve the volume in these blocks on an open /dev/fuse: the connection, or a negative Linux errno
+static long volume_ask(int fuse, int blocks, const struct question* question)
 {
 	struct { uint16_t family; char path[108]; } address = { LINUX_AF_UNIX, DISK_VOLUMES };
-	struct { size_t length; int level, type, fd, unused; } control = { 20, LINUX_SOL_SOCKET, LINUX_SCM_RIGHTS, fuse, 0 };
+	struct { size_t length; int level, type, fuse, blocks; } control = { 24, LINUX_SOL_SOCKET, LINUX_SCM_RIGHTS, fuse, blocks };
 	struct { const void* base; size_t length; } part = { question, sizeof(*question) };
 	struct { void* name; uint32_t name_length; void* parts; size_t part_count; void* control; size_t control_length; int flags; } message =
 		{ NULL, 0, &part, 1, &control, sizeof(control), 0 };
@@ -66,9 +66,9 @@ static long volume_ask(int fuse, const struct question* question)
 	return ret;
 }
 
-long disk_volume_mount(const char* disk, const char* on, unsigned int flags, unsigned int owner, unsigned int group)
+long disk_volume_mount(const char* disk, int blocks, const char* on, unsigned int flags, unsigned int owner)
 {
-	struct question question = { .owner = owner, .group = group };
+	struct question question = { 0 };
 	char type[48], options[96], source[64] = "/dev/";
 	unsigned long linux_flags = LINUX_MS_RDONLY | LINUX_MS_NOSUID | LINUX_MS_NODEV | (flags & BSD_MNT_NOEXEC ? LINUX_MS_NOEXEC : 0);
 
@@ -78,7 +78,7 @@ long disk_volume_mount(const char* disk, const char* on, unsigned int flags, uns
 	long fuse = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/dev/fuse", LINUX_O_RDWR | LINUX_O_CLOEXEC, 0);
 	if (fuse < 0)
 		return fuse;
-	long ret = volume_ask(fuse, &question);
+	long ret = volume_ask(fuse, blocks, &question);
 	if (ret >= 0)
 	{
 		const int connection = (int) ret;

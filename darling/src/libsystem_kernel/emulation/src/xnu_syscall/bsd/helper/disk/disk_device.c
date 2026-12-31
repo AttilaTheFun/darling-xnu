@@ -10,6 +10,7 @@
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/ioctl/ioctl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 
@@ -52,7 +53,7 @@ bool disk_device_open(const char* path, int linux_flags, long* result)
 {
 	struct linux_stat node;
 	unsigned int stamp;
-	char blocks[64];
+	struct vchroot_expand_args blocks;
 
 	if (strncmp(path, "/dev/", 5) != 0)
 		return false;
@@ -81,13 +82,15 @@ bool disk_device_open(const char* path, int linux_flags, long* result)
 		*result = -EACCES;
 		return true;
 	}
-	strlcpy(blocks, DISK_FILES, sizeof(blocks));
-	if (strlcat(blocks, name, sizeof(blocks)) >= sizeof(blocks))
+	blocks.flags = 0;
+	blocks.dfd = LINUX_AT_FDCWD;
+	strlcpy(blocks.path, DISK_FILES, sizeof(blocks.path));
+	if (strlcat(blocks.path, name, sizeof(DISK_FILES) + 32) >= sizeof(DISK_FILES) + 32 || vchroot_expand(&blocks) < 0)
 	{
 		*result = -ENXIO;
 		return true;
 	}
-	fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, blocks, LINUX_O_RDONLY | LINUX_O_NOFOLLOW | (linux_flags & LINUX_O_CLOEXEC) | (raw ? LINUX_O_NOATIME : 0), 0);
+	fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, blocks.path, LINUX_O_RDONLY | LINUX_O_NOFOLLOW | (linux_flags & LINUX_O_CLOEXEC) | (raw ? LINUX_O_NOATIME : 0), 0);
 	*result = fd == -2 /* ENOENT */ ? -ENXIO : fd < 0 ? errno_linux_to_bsd(fd) : fd;
 	return true;
 }
