@@ -31,8 +31,5 @@ long sys_removexattr(const char* path, const char* name, int options)
 	else
 		ret = LINUX_SYSCALL(__NR_removexattr, vc.path, linux_name);
 
-	if (ret < 0)
-		return errno_linux_xattr_to_bsd(ret);
-
-	return ret;
+	return xattr_removed(ret, LINUX_AT_FDCWD, vc.path, (options & DARWIN_XATTR_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0);
 }
