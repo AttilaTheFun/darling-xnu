@@ -42,4 +42,10 @@ long null_view_make(int source_fd, const char* from, int target_fd, unsigned int
  */
 long null_view_unmount(const char* on, int force, unsigned int user);
 
+/**
+ * Whether a null view shows a folder of the volume that is mounted on `volume` (a Linux path without links). The volume is in use
+ * then, as on a Mac; Linux would unmount it and leave the view with it.
+ */
+int null_view_shows(const char* volume);
+
 #endif // DARLING_NULL_VIEW_H

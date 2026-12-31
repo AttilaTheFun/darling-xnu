@@ -14,6 +14,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/dataless.h> // x86Sim
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/disk/disk_device.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/fsgetpath.h> // x86Sim: /.vol
 
 #include <darlingserver/rpc.h>
@@ -153,6 +154,11 @@ long sys_openat_common(int fd, const char* filename, int flags, unsigned int mod
 	int bpf_minor = bpf_device_minor(vc.path);
 	if (bpf_minor >= 0)
 		return bpf_device_open(bpf_minor, flags);
+
+	// a disk image's devices, which are files here
+	long disk;
+	if (disk_device_open(vc.path, linux_flags, &disk))
+		return nofile_limit_check_new(disk);
 
 	// when we're given O_SYMLINK, `oflags_bsd_to_linux` translates it into
 	// O_NOFOLLOW and O_PATH

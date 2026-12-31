@@ -1,6 +1,7 @@
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/getfsstat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/disk/disk_volume.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/mount/null_view.h>
 
 #include <stddef.h>
@@ -112,7 +113,7 @@ long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
 {
 	char view[1024] = "";
 	char view_from[512];
-	unsigned int view_owner;
+	unsigned int view_owner, volume_flags, volume_owner;
 	int fd;
 	struct simple_readline_buf rbuf;
 	char line[512];
@@ -158,6 +159,7 @@ long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
 				continue;
 
 			strlcpy(buf[count].f_fstypename, p, sizeof(buf[count].f_fstypename));
+			const int is_volume = disk_volume_is(p, &volume_flags, &volume_owner);
 			statfs_mac_fstypename(buf[count].f_fstypename, sizeof(buf[count].f_fstypename)); // x86Sim
 
 #ifdef __NR_statfs64
@@ -196,6 +198,8 @@ long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
 			}
 			if (is_view)
 				statfs_fill_null_view(view, view_from, view_owner, &buf[count]);
+			if (is_volume)
+				statfs_fill_disk_volume(volume_flags, volume_owner, &buf[count]);
 		}
 
 		count++;

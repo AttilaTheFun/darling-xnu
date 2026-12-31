@@ -12,6 +12,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/disk/disk_device.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getegid.h>
@@ -67,6 +68,13 @@ static void stat_owner(const struct linux_stat* lstat, uid_t* uid, gid_t* gid)
 	{
 		*uid = sys_geteuid();
 		*gid = sys_getegid();
+		// (what a service makes belongs to Linux' root, whichever user it runs as: its own files, to itself. But root is
+		// told whose a person's files are: diskarbitrationd mounts on a folder for its owner only)
+		if (*uid == 0 && lstat->st_uid != 0)
+		{
+			*uid = lstat->st_uid;
+			*gid = lstat->st_gid;
+		}
 	}
 }
 
@@ -82,6 +90,14 @@ void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
 	else
 		stat->st_rdev = lstat->st_rdev;
 	stat->st_size = lstat->st_size;
+	unsigned int mode;
+	int rdev;
+	if (disk_device_stat(lstat, &mode, &rdev))
+	{
+		stat->st_mode = mode;
+		stat->st_rdev = rdev;
+		stat->st_size = 0;
+	}
 	stat->st_blksize = lstat->st_blksize;
 	stat->st_blocks = lstat->st_blocks;
 	stat->st_atimespec.tv_sec = lstat->st_atime;
@@ -105,6 +121,14 @@ void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat)
 	else
 		stat->st_rdev = lstat->st_rdev;
 	stat->st_size = lstat->st_size;
+	unsigned int mode;
+	int rdev;
+	if (disk_device_stat(lstat, &mode, &rdev))
+	{
+		stat->st_mode = mode;
+		stat->st_rdev = rdev;
+		stat->st_size = 0;
+	}
 	stat->st_blksize = lstat->st_blksize;
 	stat->st_blocks = lstat->st_blocks;
 	stat->st_atimespec.tv_sec = lstat->st_atime;

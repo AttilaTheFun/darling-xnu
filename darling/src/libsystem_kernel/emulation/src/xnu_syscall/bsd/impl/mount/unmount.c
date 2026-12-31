@@ -9,6 +9,7 @@
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/disk/disk_volume.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/mount/null_view.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/mount_options.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/mount_table.h>
@@ -113,6 +114,15 @@ static long unmount_with_fusermount(const char* host_path, int force)
 }
 #endif
 
+// whether a disk's volume is mounted there, and whose the disk is
+static int unmount_is_disk(const char* host_path, unsigned int* owner)
+{
+	char fstype[64], options[128];
+	unsigned int flags;
+
+	return mount_table_mount_at(host_path, fstype, sizeof(fstype), options, sizeof(options)) == 0 && disk_volume_is(fstype, &flags, owner);
+}
+
 long sys_unmount(const char* path, int flags)
 {
 	struct vchroot_expand_args vc;
@@ -139,7 +149,12 @@ long sys_unmount(const char* path, int flags)
 
 	// (as on macOS, anything else is for root to unmount, or for the user who mounted it: Linux may allow more, where every
 	// process of the guest's has the privilege)
-	ret = sys_geteuid() != 0 ? -LINUX_EPERM : LINUX_SYSCALL(__NR_umount2, vc.path, (flags & BSD_MNT_FORCE) ? LINUX_MNT_DETACH : 0);
+	const unsigned int user = (unsigned int) sys_geteuid();
+	unsigned int owner = 0;
+	const int disk = unmount_is_disk(vc.path, &owner);
+	if (disk && (user == 0 || user == owner) && !(flags & BSD_MNT_FORCE) && null_view_shows(vc.path))
+		return -EBUSY;
+	ret = user != 0 && !(disk && user == owner) ? -LINUX_EPERM : LINUX_SYSCALL(__NR_umount2, vc.path, (flags & BSD_MNT_FORCE) ? LINUX_MNT_DETACH : 0);
 	if (ret == 0)
 		return 0;
 	if (ret != -LINUX_EPERM && ret != -LINUX_EACCES)
@@ -152,8 +167,6 @@ long sys_unmount(const char* path, int flags)
 		return ret;
 
 #ifndef VARIANT_DYLD
-	unsigned int owner, user = (unsigned int) sys_geteuid();
-
 	// A FUSE volume can still be unmounted by the user who mounted it, as on macOS a user can unmount the volumes they
 	// mounted. Linux and its fusermount know only Linux' user. Where that isn't the guest's user as well (one Linux user for
 	// all the guest's), it doesn't say which of them mounted the volume, and only the guest's root may.
