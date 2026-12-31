@@ -35,12 +35,7 @@ long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
 	if (linux_flags == LINUX_AT_INVALID)
 		return -EINVAL;
 
-#ifdef __NR_newfstatat
-	ret = LINUX_SYSCALL(__NR_newfstatat, vc.dfd, vc.path, &lstat, linux_flags);
-#else
-	ret = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &lstat, linux_flags);
-#endif
-
+	ret = linux_stat_at(vc.dfd, vc.path, linux_flags, &lstat);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
@@ -72,19 +67,17 @@ long sys_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
 	if (linux_flags == LINUX_AT_INVALID)
 		return -EINVAL;
 
-#ifdef __NR_newfstatat
-	ret = LINUX_SYSCALL(__NR_newfstatat, vc.dfd, vc.path, &lstat, linux_flags);
-#else
-	ret = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &lstat, linux_flags);
-#endif
-
+	ret = linux_stat_at(vc.dfd, vc.path, linux_flags, &lstat);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
 	stat_unique_file_id(vc.dfd, vc.path, linux_flags, &lstat);
 	stat_linux_to_bsd64(&lstat, stat);
 	if ((lstat.st_mode & 0170000) != 0120000) // x86Sim: chflags flags (none on symlinks)
-		stat_set_flags64(stat, x86sim_bsdflags_get_at(vc.dfd, vc.path, linux_flags & LINUX_AT_SYMLINK_NOFOLLOW));
+	{
+		struct x86sim_bsdflags kept = x86sim_bsdflags_kept_at(vc.dfd, vc.path, linux_flags & LINUX_AT_SYMLINK_NOFOLLOW);
+		stat_set_bsdflags64(stat, &kept);
+	}
 
 	return 0;
 }

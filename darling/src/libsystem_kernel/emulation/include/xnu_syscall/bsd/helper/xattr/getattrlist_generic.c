@@ -334,8 +334,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 	if (rv < 0)
 		return errno_linux_to_bsd(rv);
 
-	rv = LINUX_SYSCALL(__NR_newfstatat, vc.dfd, vc.path, &lst,
-		(options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0);
+	rv = linux_stat_at(vc.dfd, vc.path, (options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0, &lst);
 	if (rv < 0)
 		return errno_linux_to_bsd(rv);
 	stat_unique_file_id(vc.dfd, vc.path, (options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0, &lst);
@@ -343,7 +342,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 	objfd = LINUX_SYSCALL(__NR_openat, vc.dfd, vc.path,
 		LINUX_O_PATH | LINUX_O_CLOEXEC | ((options & FSOPT_NOFOLLOW) ? LINUX_O_NOFOLLOW : 0), 0);
 #else
-	rv = LINUX_SYSCALL(__NR_fstat, fd, &lst);
+	rv = linux_stat_at(fd, "", LINUX_AT_EMPTY_PATH, &lst);
 	if (rv < 0)
 		return errno_linux_to_bsd(rv);
 	stat_unique_file_id(fd, "", LINUX_AT_EMPTY_PATH, &lst);
@@ -353,7 +352,10 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 	stat_linux_to_bsd64(&lst, &st);
 	isdir = S_ISDIR(st.st_mode);
 	if (objfd >= 0 && !S_ISLNK(st.st_mode)) // x86Sim: chflags flags (helper/misc/bsdflags.h)
-		st.st_flags = x86sim_bsdflags_get_fd(objfd);
+	{
+		struct x86sim_bsdflags kept = x86sim_bsdflags_kept_fd(objfd);
+		stat_set_bsdflags64(&st, &kept);
+	}
 	if (isdir)
 		dir = alist->dirattr;
 	else

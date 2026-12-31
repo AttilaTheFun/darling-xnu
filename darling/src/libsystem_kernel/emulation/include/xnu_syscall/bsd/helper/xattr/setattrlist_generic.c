@@ -4,6 +4,8 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/conversion/stat/common.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
@@ -27,8 +29,8 @@ extern int do_linux_fchmodat(int fd, const char* path, int mode, int flag);
 #define ATTR_CMN_UUID 0x800000
 #define ATTR_CMN_GRPUUID 0x1000000
 
-// x86Sim: accept (and ignore, Linux cannot set them) creation and change times, which the
-// code below already skips over. Foundation sets NSURLCreationDateKey on the new file when
+// x86Sim: accept (and ignore, Linux cannot set it) the change time, which the code below already skips over. The creation time is
+// kept beside the flags (helper/misc/bsdflags.h), except a symbolic link's. Foundation sets NSURLCreationDateKey on the new file when
 // atomically replacing one; EINVAL made e.g. every lsd database save fail.
 // x86Sim: also the Finder info (stored as the com.apple.FinderInfo xattr, as HFS+/APFS expose it; FSNode's
 // setFinderInfo: failed with EINVAL, so PosterBoard could not create its poster "scratch" directories and drew no
@@ -101,10 +103,21 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 		return -EINVAL;
 
 	next = (char*) attributeBuffer;
+	const char* target; // (Linux' path of the file)
+#if HAS_PATH
+	target = vc.path;
+#else
+	char fd_path[32];
+	target = x86sim_fd_path(fd, fd_path);
+#endif
 
 	if (alist->commonattr & ATTR_CMN_CRTIME)
 	{
-		struct timespec* ts = (struct timespec*) next;
+		struct timespec ts;
+		__builtin_memcpy(&ts, next, sizeof(ts));
+		rv = x86sim_birth_set(target, linux_at_flag, ts.tv_sec, ts.tv_nsec);
+		if (rv == -30 /* EROFS */ || rv == -13 /* EACCES */)
+			return errno_linux_to_bsd(rv);
 		next += sizeof(struct timespec);
 	}
     if (alist->commonattr & ATTR_CMN_MODTIME)
@@ -121,6 +134,8 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 #endif
 		if (rv < 0)
 			return errno_linux_to_bsd(rv);
+		if (!(alist->commonattr & ATTR_CMN_CRTIME))
+			stat_birth_follows(target, linux_at_flag, ts->tv_sec, ts->tv_nsec);
 		next += sizeof(struct timespec);
 	}
 	if (alist->commonattr & ATTR_CMN_CHGTIME)
