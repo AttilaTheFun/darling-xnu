@@ -324,7 +324,8 @@ bool read_string(const char* path, char* dst, int maxlen)
  * it: FrontBoardServices' -[FBSOpenApplicationService openApplication:withOptions:clientHandle:completion:] asserts
  * [NSProcessInfo processInfo].processName is "lsd" (lsd aborted on every openURL: "what part about
  * LaunchServices-only did you not understand?"), and BSProcessHandle names came out as "mldr". For an mldr process
- * the name is the last path component of argv[0] (mldr puts the Mach-O's path there), truncated to maxlen - 1.
+ * the name is its program's file's when it started, which the server keeps, and of a program that says no file the last
+ * path component of argv[0], which its starter chose; truncated to maxlen - 1.
  * Returns false (dst untouched) for other processes or when /proc can't tell.
  */
 bool darling_proc_name(int pid, const char* comm, char* dst, int maxlen)
@@ -335,9 +336,13 @@ bool darling_proc_name(int pid, const char* comm, char* dst, int maxlen)
 
 	if (comm == NULL || strncmp(comm, "mldr", 5) != 0)
 		return false;
-	__simple_sprintf(path, "/proc/%d/cmdline", pid);
-	if (!read_string(path, cmdline, sizeof(cmdline)) || !cmdline[0])
-		return false;
+	uint64_t length;
+	if (dserver_rpc_get_program_text(pid, 1, cmdline, sizeof(cmdline), &length) != 0)
+	{
+		__simple_sprintf(path, "/proc/%d/cmdline", pid);
+		if (!read_string(path, cmdline, sizeof(cmdline)) || !cmdline[0])
+			return false;
+	}
 	base = cmdline;
 	for (i = 0; cmdline[i]; i++)
 		if (cmdline[i] == '/' && cmdline[i + 1])
@@ -669,15 +674,25 @@ int _sysctl_procargs(int pid, char* buf, unsigned long* buflen)
 
 	char path[56];
 	char cmdline[2048];
-	int argc = 0, i, arg0len = 0, argslen = 0;
+	char started_by[1024];
+	uint64_t length;
+	int argc = 0, i, argslen = 0;
 	int totallen, ret = 0;
 
 	__simple_sprintf(path, "/proc/%d/cmdline", pid);
 
-	if (!read_string(path, cmdline, sizeof(cmdline)))
+	// (the arguments, each with its end; the first one may be empty)
+	int fd = sys_open_nocancel(path, BSD_O_RDONLY, 0);
+	if (fd < 0)
 		return -ENOTDIR;
+	cmdline[0] = cmdline[1] = 0;
+	long got = sys_read_nocancel(fd, cmdline, sizeof(cmdline) - 1);
+	close_internal(fd);
+	if (got < 0)
+		return -ENOTDIR;
+	cmdline[got] = 0;
 
-	if (!cmdline[0])
+	if (got == 0)
 	{
 		int len;
 
@@ -689,23 +704,27 @@ int _sysctl_procargs(int pid, char* buf, unsigned long* buflen)
 
 		len = strlen(cmdline);
 		cmdline[len-1] = '\0'; // comm ends with \r
+		got = len;
 	}
 
-	for (i = 0; i < sizeof(cmdline)-1; i++)
+	// (mldr has moved the arguments to the start, and what was the end is empty)
+	while (got > 1 && !cmdline[got - 1] && !cmdline[got - 2])
+		got--;
+	for (i = 0; i < got; i++)
+		argc += !cmdline[i];
+	if (got > 0 && cmdline[got - 1]) // (longer than there is room for)
+		argc++, got++;
+	argslen = got;
+
+	// what it was started by, as its starter wrote it; of a program that the server knows nothing of, its first argument
+	if (dserver_rpc_get_program_text(pid, 0, started_by, sizeof(started_by), &length) != 0)
 	{
-		if (!cmdline[i])
-		{
-			argc++;
-			if (argc == 1)
-				arg0len = i;
-		}
-		if (i > 0 && !cmdline[i-1] && !cmdline[i])
-		{
-			argslen = i;
-			break;
-		}
+		for (i = 0; i < sizeof(started_by) - 1 && cmdline[i]; i++)
+			started_by[i] = cmdline[i];
+		started_by[i] = 0;
 	}
-	totallen = sizeof(int) + arg0len + 2 + argslen + 1;
+	const int startedlen = strlen(started_by);
+	totallen = sizeof(int) + startedlen + 2 + argslen + 1;
 
 	if (*buflen < totallen)
 	{
@@ -716,10 +735,10 @@ int _sysctl_procargs(int pid, char* buf, unsigned long* buflen)
 	{
 		*buflen = totallen;
 		memcpy(buf, &argc, sizeof(argc));
-		strcpy(buf+sizeof(argc), cmdline); // copy arg0 as executable_path (TODO: not 100% correct)
-		buf[sizeof(argc)+arg0len+1] = 0;
-		buf[sizeof(argc)+arg0len+2] = 0;
-		memcpy(buf+sizeof(argc)+arg0len+2, cmdline, argslen+1);
+		strcpy(buf+sizeof(argc), started_by);
+		buf[sizeof(argc)+startedlen+1] = 0;
+		memcpy(buf+sizeof(argc)+startedlen+2, cmdline, argslen);
+		buf[totallen - 1] = 0;
 	}
 
 	return ret;

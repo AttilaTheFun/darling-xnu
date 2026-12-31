@@ -5,6 +5,10 @@
 #include <sys/signal.h>
 
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/conversion/duct_errno.h>
+#include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
@@ -634,4 +638,52 @@ int __darling_own_executable_path(int pid, char* buffer, uint64_t size, uint64_t
 		__atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
 	}
 	return result;
+}
+
+// The file that a process was started from, open for reading: what it is (its signature, its entitlements, its platform) is
+// read from that, as on XNU. A program of Darling's own says no file: the one at its path. (iokitd asks too.)
+VISIBLE
+int __darling_program_open(int pid)
+{
+	char path[4096];
+	uint64_t length;
+	int fd = -1;
+	if (dserver_rpc_get_executable_file(pid, &fd) == 0 && fd >= 0)
+		return fd;
+	int result = dserver_rpc_get_executable_path(pid, path, sizeof(path), &length);
+	if (result != 0)
+		return result < 0 ? result : -result;
+	return length < sizeof(path) ? LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0) : -LINUX_ENAMETOOLONG;
+}
+
+// Where that file is now, as XNU's proc_pidpath says it: under its new name when it was renamed, and nowhere (ENOENT) when it
+// was removed; if there is another file under its name by then, that name.
+int __darling_program_path(int pid, char* buffer, uint64_t size, uint64_t* length)
+{
+	static const char removed[] = " (deleted)";
+	const long tail = sizeof(removed) - 1;
+	char link[48];
+	int fd = -1;
+	if (dserver_rpc_get_executable_file(pid, &fd) != 0 || fd < 0)
+		return dserver_rpc_get_executable_path(pid, buffer, size, length);
+	__simple_sprintf(link, "/proc/self/fd/%d", fd);
+	long found = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, link, buffer, size - 1);
+	LINUX_SYSCALL(__NR_close, fd);
+	if (found <= 0)
+		return LINUX_ENOENT;
+	buffer[found] = 0;
+	bool said = found > tail;
+	for (long i = 0; said && i < tail; i++)
+		said = buffer[found - tail + i] == removed[i];
+	if (said)
+	{
+		struct linux_stat there;
+		found -= tail;
+		buffer[found] = 0;
+		if (LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, buffer, &there, LINUX_AT_SYMLINK_NOFOLLOW) != 0)
+			return LINUX_ENOENT;
+	}
+	if (length)
+		*length = found;
+	return 0;
 }

@@ -614,6 +614,8 @@ extern void sigexc_thread_exit(void);
 extern int dserver_rpc_set_dyld_info(unsigned long long, unsigned long long);
 extern int dserver_rpc_started_suspended(_Bool*);
 extern int dserver_rpc_get_tracer(int*);
+extern int dserver_rpc_set_executable_file(int);
+extern int dserver_rpc_get_executable_file(int, int*);
 extern void (*__darling_thread_ports_hook)(int);
 extern void* (*__darling_user_state_hook)(void*, void**);
 
@@ -637,6 +639,8 @@ struct darling_applehost_interface
 	int (*get_tracer)(int*);
 	void (**thread_ports)(int);
 	void* (**user_state)(void*, void**);
+	int (*set_program_file)(int);
+	int (*program_file)(int, int*);
 };
 
 __attribute__((visibility("default")))
@@ -656,6 +660,8 @@ const struct darling_applehost_interface* __darling_applehost_interface(void)
 		&dserver_rpc_get_tracer,
 		&__darling_thread_ports_hook,
 		&__darling_user_state_hook,
+		&dserver_rpc_set_executable_file,
+		&dserver_rpc_get_executable_file,
 	};
 	return &interface;
 }

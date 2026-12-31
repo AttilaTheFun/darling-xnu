@@ -179,6 +179,8 @@ long execve_with_signal_defaults(const char* fname, const char** argvp, const ch
 	char mldr_lifetime_pipe_env[32] = { '\0' };
 	char mldr_nofile_env[48] = { '\0' };
 	char android_ld_env[3 * 4096] = { '\0' };
+	char script_argv0[2 * 4096 + 2];
+	const char* started_by = fname;
 
 	ret = dserver_rpc_mldr_path(mldr_path, sizeof(mldr_path), &mldr_path_length);
 	if (ret < 0) {
@@ -198,7 +200,8 @@ long execve_with_signal_defaults(const char* fname, const char** argvp, const ch
 	char shebang[256];
 	int fd = sys_open_nocancel(fname, BSD_O_RDONLY, 0);
 	if (fd < 0)
-		return fd;
+		// (an open file that has no name any more isn't started by its descriptor)
+		return fd == -ENOENT && strncmp(fname, "/dev/fd/", 8) == 0 ? -EACCES : fd;
 
 	ret = sys_read_nocancel(fd, shebang, sizeof(shebang));
 	if (ret < 0)
@@ -268,14 +271,14 @@ long execve_with_signal_defaults(const char* fname, const char** argvp, const ch
 		while (argvp[orig_argc])
 			orig_argc++;
 
-		// Allocate a new argvp: mldr_path, interp (vc.path), [arg], fname,
+		// Allocate a new argvp: mldr_path "!" interp's path, interp as the script has it, [arg], fname,
 		// argvp[1..orig_argc-1], NULL. That is at most orig_argc + 4 entries,
 		// or 5 when the caller passed an empty argv.
 		modargvp = (const char**) __builtin_alloca(sizeof(void*) * (orig_argc + 5));
 
 		i = 0;
-		modargvp[i++] = mldr_path;
-		modargvp[i++] = vc.path; // expanded later
+		modargvp[i++] = script_argv0; // written below
+		modargvp[i++] = interp;
 		if (arg != NULL)
 			modargvp[i++] = arg;
 		modargvp[i++] = fname;
@@ -292,6 +295,10 @@ long execve_with_signal_defaults(const char* fname, const char** argvp, const ch
 		ret = vchroot_expand(&vc);
 		if (ret < 0)
 			return errno_linux_to_bsd(ret);
+		strcpy(script_argv0, mldr_path);
+		strcat(script_argv0, "!");
+		strcat(script_argv0, vc.path);
+		started_by = interp;
 
 		path_to_exec = mldr_path;
 	} else if (is_macho) {
@@ -438,6 +445,10 @@ long execve_with_signal_defaults(const char* fname, const char** argvp, const ch
 			}
 		}
 	}
+
+	// (what KERN_PROCARGS2 says first of the program, from the exec on)
+	if (is_script || is_macho)
+		dserver_rpc_say_started_by(started_by, strlen(started_by));
 
 	// let xtrace inject itself into the execve, if necessary
 	_xtrace_execve_inject(&envp);
