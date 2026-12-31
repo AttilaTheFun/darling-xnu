@@ -36,7 +36,8 @@ bool disk_device_stat(const struct linux_stat* file, unsigned int* mode, int* rd
 	unsigned int stamp;
 	if (!stamp_of(file, &stamp))
 		return false;
-	*mode = (stamp & 8 ? 0020000 /* S_IFCHR */ : 0060000 /* S_IFBLK */) | (file->st_mode & 0777);
+	// (and whether it is ejected: iokitd, the disk's driver, sees its own files as disks too, and looks for that)
+	*mode = (stamp & 8 ? 0020000 /* S_IFCHR */ : 0060000 /* S_IFBLK */) | (file->st_mode & (0777 | DISK_EJECTED));
 	*rdev = DISK_MAJOR << 24 | stamp >> 4;
 	return true;
 }
