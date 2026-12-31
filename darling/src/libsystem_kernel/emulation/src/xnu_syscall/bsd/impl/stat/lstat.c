@@ -30,18 +30,7 @@ long sys_lstat(const char* path, struct stat* stat)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
-	#if defined(__NR_lstat64)
-		ret = LINUX_SYSCALL(__NR_lstat64, vc.path, &lstat);
-	#elif defined(__NR_lstat)
-		ret = LINUX_SYSCALL(__NR_lstat, vc.path, &lstat);
-	#else
-		#if defined(__NR_newfstatat)
-			ret = LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
-		#else
-			ret = LINUX_SYSCALL(__NR_fstatat64, LINUX_AT_FDCWD, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
-		#endif
-	#endif
-
+	ret = linux_stat_at(LINUX_AT_FDCWD, vc.path, LINUX_AT_SYMLINK_NOFOLLOW, &lstat);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
@@ -69,25 +58,17 @@ long sys_lstat64(const char* path, darling_stat64_t* stat)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
-	#if defined(__NR_lstat64)
-		ret = LINUX_SYSCALL(__NR_lstat64, vc.path, &lstat);
-	#elif defined(__NR_lstat)
-		ret = LINUX_SYSCALL(__NR_lstat, vc.path, &lstat);
-	#else
-		#if defined(__NR_newfstatat)
-			ret = LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
-		#else
-			ret = LINUX_SYSCALL(__NR_fstatat64, LINUX_AT_FDCWD, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
-		#endif
-	#endif
-
+	ret = linux_stat_at(LINUX_AT_FDCWD, vc.path, LINUX_AT_SYMLINK_NOFOLLOW, &lstat);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
 	stat_unique_file_id(LINUX_AT_FDCWD, vc.path, LINUX_AT_SYMLINK_NOFOLLOW, &lstat);
 	stat_linux_to_bsd64(&lstat, stat);
 	if ((lstat.st_mode & 0170000) != 0120000) // x86Sim: chflags flags (none on symlinks)
-		stat_set_flags64(stat, x86sim_bsdflags_get_at(vc.dfd, vc.path, 1));
+	{
+		struct x86sim_bsdflags kept = x86sim_bsdflags_kept_at(vc.dfd, vc.path, 1);
+		stat_set_bsdflags64(stat, &kept);
+	}
 
 	return 0;
 }
