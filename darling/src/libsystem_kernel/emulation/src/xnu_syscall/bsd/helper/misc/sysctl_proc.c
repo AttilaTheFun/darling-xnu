@@ -692,6 +692,10 @@ int _sysctl_procargs(int pid, char* buf, unsigned long* buflen)
 		return -ENOTDIR;
 	cmdline[got] = 0;
 
+	// (Linux says none once the page they are on is shared with somebody: the server reads them there)
+	if (got == 0 && dserver_rpc_get_program_text(pid, 2, cmdline, sizeof(cmdline), &length) == 0)
+		got = length < sizeof(cmdline) ? length : sizeof(cmdline) - 1;
+
 	if (got == 0)
 	{
 		int len;
