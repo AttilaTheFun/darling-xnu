@@ -643,7 +643,8 @@ int __darling_own_executable_path(int pid, char* buffer, uint64_t size, uint64_t
 // The file that a process was started from, open for reading: what it is (its signature, its entitlements, its platform) is
 // read from that, as on XNU. A program of Darling's own says no file: the one at its path. (iokitd asks too.)
 // hash: of its signature's code directory as it was when the program started (zeros: it had none). The file can be written to
-// later: its signature counts while it still has that hash. false in `said`: the program's own loader said no file.
+// later: its signature counts while it still has that hash. (Zeros also once it was opened for writing: a running program has no
+// entitlements from then on.) false in `said`: the program's own loader said no file.
 VISIBLE
 int __darling_program_open_as_started(int pid, uint8_t hash[32], bool* said)
 {
@@ -652,8 +653,12 @@ int __darling_program_open_as_started(int pid, uint8_t hash[32], bool* said)
 	int fd = -1;
 	unsigned long long words[4] = { 0 };
 	unsigned int status = 0;
-	*said = dserver_rpc_get_executable_file(pid, &fd, &words[0], &words[1], &words[2], &words[3], &status) == 0 && fd >= 0;
-	__builtin_memcpy(hash, words, sizeof(words));
+	bool written = false;
+	*said = dserver_rpc_get_executable_file(pid, &fd, &words[0], &words[1], &words[2], &words[3], &status, &written) == 0 && fd >= 0;
+	if (written)
+		__builtin_memset(hash, 0, sizeof(words));
+	else
+		__builtin_memcpy(hash, words, sizeof(words));
 	if (*said)
 		return fd;
 	int result = dserver_rpc_get_executable_path(pid, path, sizeof(path), &length);
@@ -680,7 +685,8 @@ int __darling_program_path(int pid, char* buffer, uint64_t size, uint64_t* lengt
 	int fd = -1;
 	unsigned long long words[4];
 	unsigned int status;
-	if (dserver_rpc_get_executable_file(pid, &fd, &words[0], &words[1], &words[2], &words[3], &status) != 0 || fd < 0)
+	bool written;
+	if (dserver_rpc_get_executable_file(pid, &fd, &words[0], &words[1], &words[2], &words[3], &status, &written) != 0 || fd < 0)
 		return dserver_rpc_get_executable_path(pid, buffer, size, length);
 	__simple_sprintf(link, "/proc/self/fd/%d", fd);
 	long found = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, link, buffer, size - 1);

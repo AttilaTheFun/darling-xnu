@@ -6,6 +6,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/common/simple.h>
@@ -62,6 +63,15 @@ static int reopen_non_symlink(int pfd, int linux_flags)
 		return pfd;
 	LINUX_SYSCALL(__NR_close, pfd); // never seen by the caller
 	return nfd;
+}
+
+// A program that runs has no entitlements any more once its file was opened for writing, whether anything is written or not (XNU
+// takes the signature off the vnode). The server knows which files running programs have; it is asked about those that can be one's.
+static void opened_for_writing(int fd)
+{
+	struct linux_stat st;
+	if (LINUX_SYSCALL(__NR_fstat, fd, &st) == 0 && (st.st_mode & 0170000) == 0100000 && (st.st_mode & 0111) != 0)
+		dserver_rpc_program_file_opened(fd);
 }
 
 long sys_openat(int fd, const char* filename, int flags, unsigned int mode)
@@ -196,6 +206,10 @@ long sys_openat_common(int fd, const char* filename, int flags, unsigned int mod
 				ret = reopen_non_symlink(ret, linux_flags);
 		}
 	}
+
+	// (not one that this call made)
+	if (ret >= 0 && !exclusive_create && (linux_flags & 3) != LINUX_O_RDONLY)
+		opened_for_writing(ret);
 
 	return nofile_limit_check_new(ret);
 }
