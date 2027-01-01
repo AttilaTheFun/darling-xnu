@@ -68,4 +68,17 @@ struct xnu__posix_spawn_file_actions
 };
 typedef struct xnu__posix_spawn_file_actions* xnu_posix_spawn_file_actions_t;
 
+// what a program says to a policy about the one it starts ([xnu]/bsd/sys/spawn_internal.h)
+struct xnu__posix_spawn_mac_policy_extensions
+{
+	int psmx_alloc;
+	int psmx_count;
+	struct
+	{
+		char policyname[128];
+		const void* data;
+		uint64_t datalen;
+	} psmx_extensions[];
+};
+
 #endif // DARLING_CONVERSION_PROCESS_POSIX_SPAWN
