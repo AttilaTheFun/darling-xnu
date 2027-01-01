@@ -642,18 +642,42 @@ int __darling_own_executable_path(int pid, char* buffer, uint64_t size, uint64_t
 
 // The file that a process was started from, open for reading: what it is (its signature, its entitlements, its platform) is
 // read from that, as on XNU. A program of Darling's own says no file: the one at its path. (iokitd asks too.)
+// hash: of its signature's code directory as it was when the program started (zeros: it had none). The file can be written to
+// later: its signature counts while it still has that hash. ZEROS MEAN THAT NOTHING COUNTS: the program had no signature, or its
+// file was opened for writing since, and a running program has no entitlements from then on. They are not a reason to skip the
+// comparison. false in `said`: no loader said a file, so it is one of Darling's own programs, and nothing is granted for it. When
+// the server can't be asked there is no file either (a negative error).
 VISIBLE
-int __darling_program_open(int pid)
+int __darling_program_open_as_started(int pid, uint8_t hash[32], bool* said)
 {
 	char path[4096];
 	uint64_t length;
 	int fd = -1;
-	if (dserver_rpc_get_executable_file(pid, &fd) == 0 && fd >= 0)
+	unsigned long long words[4] = { 0 };
+	unsigned int status = 0;
+	bool written = false;
+	const int error = dserver_rpc_get_executable_file(pid, &fd, &words[0], &words[1], &words[2], &words[3], &status, &written);
+	*said = error == 0 && fd >= 0;
+	if (written)
+		__builtin_memset(hash, 0, sizeof(words));
+	else
+		__builtin_memcpy(hash, words, sizeof(words));
+	if (*said)
 		return fd;
+	if (error != LINUX_ESRCH) // (that one alone says that there is none)
+		return error < 0 ? error : -LINUX_EIO;
 	int result = dserver_rpc_get_executable_path(pid, path, sizeof(path), &length);
 	if (result != 0)
 		return result < 0 ? result : -result;
 	return length < sizeof(path) ? LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0) : -LINUX_ENAMETOOLONG;
+}
+
+VISIBLE
+int __darling_program_open(int pid)
+{
+	uint8_t hash[32];
+	bool said;
+	return __darling_program_open_as_started(pid, hash, &said);
 }
 
 // Where that file is now, as XNU's proc_pidpath says it: under its new name when it was renamed, and nowhere (ENOENT) when it
@@ -664,7 +688,10 @@ int __darling_program_path(int pid, char* buffer, uint64_t size, uint64_t* lengt
 	const long tail = sizeof(removed) - 1;
 	char link[48];
 	int fd = -1;
-	if (dserver_rpc_get_executable_file(pid, &fd) != 0 || fd < 0)
+	unsigned long long words[4];
+	unsigned int status;
+	bool written;
+	if (dserver_rpc_get_executable_file(pid, &fd, &words[0], &words[1], &words[2], &words[3], &status, &written) != 0 || fd < 0)
 		return dserver_rpc_get_executable_path(pid, buffer, size, length);
 	__simple_sprintf(link, "/proc/self/fd/%d", fd);
 	long found = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, link, buffer, size - 1);

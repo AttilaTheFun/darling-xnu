@@ -6,6 +6,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/common/simple.h>
@@ -62,6 +63,15 @@ static int reopen_non_symlink(int pfd, int linux_flags)
 		return pfd;
 	LINUX_SYSCALL(__NR_close, pfd); // never seen by the caller
 	return nfd;
+}
+
+// A program that runs has no entitlements any more once its file was opened for writing, whether anything is written or not (XNU
+// takes the signature off the vnode). The server knows which files running programs have; it is asked about those that can be one's.
+static void opened_for_writing(int fd)
+{
+	struct linux_stat st;
+	if (LINUX_SYSCALL(__NR_fstat, fd, &st) == 0 && (st.st_mode & 0170000) == 0100000 && (st.st_mode & 0111) != 0)
+		dserver_rpc_program_file_opened(fd);
 }
 
 long sys_openat(int fd, const char* filename, int flags, unsigned int mode)
@@ -168,6 +178,12 @@ long sys_openat_common(int fd, const char* filename, int flags, unsigned int mod
 	// that for other syscalls, we either have to check for this and use an
 	// `l` variant (e.g. `llistxattr` instead of `listxatrr`) or we're screwed
 
+	// (the server keeps a running program's signature when its file is opened for writing, so it hears of that before the file is
+	// emptied, which is done below)
+	const bool empty_it = (linux_flags & LINUX_O_TRUNC) && (linux_flags & 3) != LINUX_O_RDONLY && !exclusive_create;
+	if (empty_it)
+		linux_flags &= ~LINUX_O_TRUNC;
+
 	ret = LINUX_SYSCALL_C(cancelable, __NR_openat, vc.dfd, vc.path, linux_flags, mode);
 	// x86Sim: a name looked up in a dataless directory makes it materialize first (helper/misc/dataless.c)
 	if (ret == -2 /* Linux ENOENT */ && x86sim_dataless_fault_parent(vc.dfd, vc.path) == 1)
@@ -194,6 +210,22 @@ long sys_openat_common(int fd, const char* filename, int flags, unsigned int mod
 				ret = errno_linux_to_bsd(ret);
 			else if (linux_flags & LINUX_O_PATH)
 				ret = reopen_non_symlink(ret, linux_flags);
+		}
+	}
+
+	// (not one that this call made)
+	if (ret >= 0 && !exclusive_create && (linux_flags & 3) != LINUX_O_RDONLY)
+	{
+		opened_for_writing(ret);
+		struct linux_stat st;
+		if (empty_it && LINUX_SYSCALL(__NR_fstat, ret, &st) == 0 && (st.st_mode & 0170000) == 0100000)
+		{
+			const long emptied = LINUX_SYSCALL(__NR_ftruncate, ret, 0);
+			if (emptied < 0)
+			{
+				LINUX_SYSCALL(__NR_close, ret);
+				ret = errno_linux_to_bsd(emptied);
+			}
 		}
 	}
 

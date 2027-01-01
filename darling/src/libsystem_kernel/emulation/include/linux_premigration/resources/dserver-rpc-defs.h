@@ -109,6 +109,9 @@ static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hoo
 // copy only what the signal's handler and this call put on its stack, a few kilobytes at its end. The frames above are callers
 // that wait, however deep they go. (A thread that was still running may have written anywhere, and so may every other one: whoever
 // shares the memory of a program that runs has that race anyway.)
+//
+// What the pwrite answers isn't looked at: there is no way to say it from here. It can't fall short: the server sends a range that
+// lies in one mapping with one protection, so there is no guard page in the part that is written, and the file is as long as it.
 static long int dserver_rpc_hooks_mmap_own_copy(const dserver_s2c_call_mmap_t* call) {
 	const unsigned long low = ((unsigned long)__builtin_frame_address(0) & ~4095ul) - 4096, high = low + 1024 * 1024;
 	const unsigned long from = low > call->address ? low : call->address;
