@@ -614,7 +614,8 @@ extern void sigexc_thread_exit(void);
 extern int dserver_rpc_set_dyld_info(unsigned long long, unsigned long long);
 extern int dserver_rpc_started_suspended(_Bool*);
 extern int dserver_rpc_get_tracer(int*);
-extern int dserver_rpc_set_executable_file(int, unsigned long long, unsigned long long, unsigned long long, unsigned long long, unsigned int);
+extern int dserver_rpc_set_executable_file(int, unsigned long long, unsigned long long, unsigned long long, unsigned long long, unsigned int, unsigned long long, unsigned long long);
+extern int dserver_rpc_program_signature(int, unsigned long long, unsigned long long, unsigned long long, unsigned long long, int*);
 extern int dserver_rpc_get_executable_file(int, int*, unsigned long long*, unsigned long long*, unsigned long long*, unsigned long long*, unsigned int*, _Bool*);
 extern int dserver_rpc_responsible_process(int, unsigned int, _Bool, int*, unsigned int*, _Bool*, int*, unsigned long long*, unsigned long long*, unsigned long long*, unsigned long long*, unsigned int*);
 extern void (*__darling_thread_ports_hook)(int);
@@ -640,9 +641,10 @@ struct darling_applehost_interface
 	int (*get_tracer)(int*);
 	void (**thread_ports)(int);
 	void* (**user_state)(void*, void**);
-	int (*set_program_file)(int, unsigned long long, unsigned long long, unsigned long long, unsigned long long, unsigned int);
+	int (*set_program_file)(int, unsigned long long, unsigned long long, unsigned long long, unsigned long long, unsigned int, unsigned long long, unsigned long long);
 	int (*program_file)(int, int*, unsigned long long*, unsigned long long*, unsigned long long*, unsigned long long*, unsigned int*, _Bool*);
 	int (*responsible_process)(int, unsigned int, _Bool, int*, unsigned int*, _Bool*, int*, unsigned long long*, unsigned long long*, unsigned long long*, unsigned long long*, unsigned int*);
+	int (*program_signature)(int, unsigned long long, unsigned long long, unsigned long long, unsigned long long, int*);
 };
 
 __attribute__((visibility("default")))
@@ -665,6 +667,7 @@ const struct darling_applehost_interface* __darling_applehost_interface(void)
 		&dserver_rpc_set_executable_file,
 		&dserver_rpc_get_executable_file,
 		&dserver_rpc_responsible_process,
+		&dserver_rpc_program_signature,
 	};
 	return &interface;
 }
