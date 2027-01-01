@@ -97,6 +97,44 @@ static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hoo
 #endif
 };
 
+#if defined(__aarch64__)
+// The file is a copy of the memory it is to replace (`own_copy`), and this thread may be on a stack in that memory. Then the copy
+// is older than what the thread has written since (the message itself, for one), and the mapping would take that back: the reply
+// went out with the number of the call before, and the server waited for it for ever. So the stack is written to the file once
+// more, and the file takes its place with nothing written in between: both system calls are made with registers only.
+//
+// Written is what lies both in the memory to be replaced and between a page below this function's frame (it reaches no further
+// down) and a megabyte above that. What is outside of that memory isn't replaced, and needs no copy; of a part of the stack that
+// is inside, the part is written. A megabyte is enough: a suspended thread, or one that waits in a call, has written since the
+// copy only what the signal's handler and this call put on its stack, a few kilobytes at its end. The frames above are callers
+// that wait, however deep they go. (A thread that was still running may have written anywhere, and so may every other one: whoever
+// shares the memory of a program that runs has that race anyway.)
+static long int dserver_rpc_hooks_mmap_own_copy(const dserver_s2c_call_mmap_t* call) {
+	const unsigned long low = ((unsigned long)__builtin_frame_address(0) & ~4095ul) - 4096, high = low + 1024 * 1024;
+	const unsigned long from = low > call->address ? low : call->address;
+	const unsigned long end = call->address + call->length, to = high < end ? high : end;
+	const unsigned long arguments[] = {
+		call->fd, from, from < to ? to - from : 0, call->offset + (from - call->address),
+		call->address, call->length, call->protection, call->flags, call->fd, call->offset,
+	};
+	register const unsigned long* given asm("x9") = arguments;
+	register long int result asm("x0");
+	asm volatile(
+		"ldp x0, x1, [x9]\n"
+		"ldp x2, x3, [x9, #16]\n"
+		"mov x8, %[pwrite]\n"
+		"svc #0\n"
+		"ldp x0, x1, [x9, #32]\n"
+		"ldp x2, x3, [x9, #48]\n"
+		"ldp x4, x5, [x9, #64]\n"
+		"mov x8, %[mmap]\n"
+		"svc #0\n"
+		: "=r"(result) : "r"(given), [pwrite] "i"(__NR_pwrite64), [mmap] "i"(__NR_mmap)
+		: "x1", "x2", "x3", "x4", "x5", "x8", "memory", "cc");
+	return result;
+};
+#endif
+
 static long int dserver_rpc_hooks_receive_message(int socket, dserver_rpc_hooks_msghdr_t* out_message) {
 	long int ret = 0;
 	// recvmsg() shrinks msg_controllen to the size of the control data it received. after an S2C call, restore it
@@ -150,6 +188,11 @@ retry:
 #ifdef __NR_mmap2
 					call_ret = (void*)LINUX_SYSCALL(__NR_mmap2, mmap_call->address, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset / 4096);
 #else
+#if defined(__aarch64__)
+					if (mmap_call->own_copy && mmap_call->fd >= 0)
+						call_ret = dserver_rpc_hooks_mmap_own_copy(mmap_call);
+					else
+#endif
 					call_ret = (void*)LINUX_SYSCALL(__NR_mmap, mmap_call->address, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset);
 #endif
 
