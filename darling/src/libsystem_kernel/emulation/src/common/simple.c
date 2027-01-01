@@ -643,8 +643,10 @@ int __darling_own_executable_path(int pid, char* buffer, uint64_t size, uint64_t
 // The file that a process was started from, open for reading: what it is (its signature, its entitlements, its platform) is
 // read from that, as on XNU. A program of Darling's own says no file: the one at its path. (iokitd asks too.)
 // hash: of its signature's code directory as it was when the program started (zeros: it had none). The file can be written to
-// later: its signature counts while it still has that hash. (Zeros also once it was opened for writing: a running program has no
-// entitlements from then on.) false in `said`: the program's own loader said no file.
+// later: its signature counts while it still has that hash. ZEROS MEAN THAT NOTHING COUNTS: the program had no signature, or its
+// file was opened for writing since, and a running program has no entitlements from then on. They are not a reason to skip the
+// comparison. false in `said`: no loader said a file, so it is one of Darling's own programs, and nothing is granted for it. When
+// the server can't be asked there is no file either (a negative error).
 VISIBLE
 int __darling_program_open_as_started(int pid, uint8_t hash[32], bool* said)
 {
@@ -654,13 +656,16 @@ int __darling_program_open_as_started(int pid, uint8_t hash[32], bool* said)
 	unsigned long long words[4] = { 0 };
 	unsigned int status = 0;
 	bool written = false;
-	*said = dserver_rpc_get_executable_file(pid, &fd, &words[0], &words[1], &words[2], &words[3], &status, &written) == 0 && fd >= 0;
+	const int error = dserver_rpc_get_executable_file(pid, &fd, &words[0], &words[1], &words[2], &words[3], &status, &written);
+	*said = error == 0 && fd >= 0;
 	if (written)
 		__builtin_memset(hash, 0, sizeof(words));
 	else
 		__builtin_memcpy(hash, words, sizeof(words));
 	if (*said)
 		return fd;
+	if (error != LINUX_ESRCH) // (that one alone says that there is none)
+		return error < 0 ? error : -LINUX_EIO;
 	int result = dserver_rpc_get_executable_path(pid, path, sizeof(path), &length);
 	if (result != 0)
 		return result < 0 ? result : -result;
