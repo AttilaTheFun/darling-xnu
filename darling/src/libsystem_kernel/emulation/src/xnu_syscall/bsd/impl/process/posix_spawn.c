@@ -282,7 +282,9 @@ static bool spawn_gives_up(const struct _posix_spawn_args_desc* desc)
 	const struct xnu__posix_spawn_mac_policy_extensions* said = desc ? desc->mac_extensions : NULL;
 	if (said == NULL || desc->mac_extensions_size < sizeof(*said))
 		return false;
-	for (int i = 0; i < said->psmx_count; i++)
+	// (as many as there is room for in what was given)
+	const uint64_t room = (desc->mac_extensions_size - sizeof(*said)) / sizeof(said->psmx_extensions[0]);
+	for (int i = 0; i < said->psmx_count && (uint64_t) i < room; i++)
 	{
 		const struct { uint32_t version, size, give_up; }* what = said->psmx_extensions[i].data;
 		if (strcmp(said->psmx_extensions[i].policyname, "Quarantine") == 0 && what != NULL && said->psmx_extensions[i].datalen >= sizeof(*what))
